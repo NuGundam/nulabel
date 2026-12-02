@@ -42,6 +42,7 @@ else:
     HERE = os.path.dirname(os.path.abspath(__file__))
     if os.path.basename(HERE).lower() == "source":
         HERE = os.path.dirname(HERE)
+VERSION = "1.2.2"  # shown in the window title; keep source/version_info.txt in step
 PRESET_DIR = os.path.join(HERE, "presets")
 LABELS_DIR = os.path.join(HERE, "Labels")
 TEMPLATE_DIR = os.path.join(HERE, "template")
@@ -1405,7 +1406,7 @@ def find_ptouch_editors():
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("nulabel")
+        self.title(f"nulabel v{VERSION}")
         self._set_icon()
         self.minsize(720, 520)
         self._restore_window()
