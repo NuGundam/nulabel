@@ -13,6 +13,10 @@ Folder contents
   source\               Python source code (only needed to change the tool)
 
 How to use
+  0. Bringing in your own files: the "Import your files" bar near the top has
+       Import Excel / CSV...          rows from a spreadsheet
+       Add P-touch template (.lbx)... your own label layout
+       Paste from Excel               cells copied in Excel
   1. Pick a Template. The table shows one column per field in that label,
      e.g. cat6wrap = PORT, Device; qsfp_switch_flag = SW Port, Location,
      Device, Dev Port. Each row in the table is one label.
@@ -51,6 +55,7 @@ How to use
      Picking a template loads its preset automatically (the one you used
      last for that template); its presets are listed first in Preset.
   4. Copies per label: 2 = one per cable end.
+     Hover over any button, box or setting for a short explanation of it.
      Preview > Label view draws every label the way P-touch shows it.
      Zoom with the Zoom box. Click a label to jump to its row, or select
      rows to highlight their labels. The List tab shows the plain text.
@@ -125,12 +130,22 @@ Notes
     on any PC. Labels made with an older version of this tool (.xlsx) should
     be generated again.
   - Close the _DATABASE_ .csv in Excel before generating again under the same name.
-  - Windows may show a SmartScreen warning the first time, because the .exe
-    is not signed. Click "More info" then "Run anyway".
+  - "Windows protected your PC" / "Unknown publisher" warning: Windows shows it
+    for programs that are not digitally signed AND were downloaded (browser,
+    email, GitHub, Teams chat download). To avoid it:
+      * Share the folder through a OneDrive / SharePoint / Teams-synced folder
+        or copy it from a network share instead of downloading it - such
+        copies are not marked as downloaded, so there is no warning.
+      * Or, before extracting a downloaded zip: right-click the zip >
+        Properties > tick "Unblock" > OK (PowerShell: Unblock-File nulabel.zip).
+        Then extract - the program runs without the warning.
+      * If the warning does appear: "More info" > "Run anyway" (once).
+    The only way to remove it everywhere is signing nulabel.exe with a
+    code-signing certificate (e.g. your company's code-signing service).
   - Command line: "nulabel.exe" --batch "<preset name>"
     generates a preset into Labels\ without opening the window.
 
 Rebuilding the .exe after changing source\nulabel.pyw
   pip install pyinstaller openpyxl
-  pyinstaller --onefile --windowed --name nulabel --icon source\nulabel.ico --add-data "source\nulabel.ico;." source\nulabel.pyw
+  pyinstaller --onefile --windowed --name nulabel --icon source\nulabel.ico --add-data "source\nulabel.ico;." --version-file source\version_info.txt source\nulabel.pyw
   then copy dist\nulabel.exe into this folder.

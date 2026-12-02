@@ -159,6 +159,158 @@ def bump_rack(text, by, prefix="R"):
     return text[:m.start(1)] + new + text[m.end(1):]
 
 
+class Tooltip:
+    """Small info box that appears when the mouse rests on a widget."""
+    current = None
+    colors = {"bg": "#ffffff", "fg": "#1f2328", "border": "#8c959f"}
+
+    def __init__(self, widget, text, delay=550):
+        self.w, self.text, self.delay = widget, text, delay
+        self.job = None
+        self.tip = None
+        widget.bind("<Enter>", self._enter, add="+")
+        widget.bind("<Leave>", self._leave, add="+")
+        widget.bind("<ButtonPress>", self._leave, add="+")
+        widget.bind("<Destroy>", self._leave, add="+")
+
+    def _enter(self, _e=None):
+        self._cancel()
+        self.job = self.w.after(self.delay, self._show)
+
+    def _leave(self, _e=None):
+        self._cancel()
+        self._hide()
+
+    def _cancel(self):
+        if self.job:
+            try:
+                self.w.after_cancel(self.job)
+            except tk.TclError:
+                pass
+            self.job = None
+
+    def _show(self):
+        self.job = None
+        if Tooltip.current:
+            Tooltip.current._hide()
+        try:
+            x, y = self.w.winfo_pointerxy()
+        except tk.TclError:
+            return
+        c = Tooltip.colors
+        tip = tk.Toplevel(self.w)
+        tip.wm_overrideredirect(True)
+        try:
+            tip.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        frame = tk.Frame(tip, background=c["border"], padx=1, pady=1)
+        frame.pack()
+        tk.Label(frame, text=self.text, justify="left", wraplength=340, background=c["bg"], foreground=c["fg"],
+                 font=("Segoe UI", 9), padx=8, pady=5).pack()
+        tip.update_idletasks()
+        sw, sh = tip.winfo_screenwidth(), tip.winfo_screenheight()
+        tw, th = tip.winfo_reqwidth(), tip.winfo_reqheight()
+        tx, ty = x + 14, y + 20
+        if tx + tw > sw - 4:
+            tx = max(4, sw - tw - 4)
+        if ty + th > sh - 40:
+            ty = max(4, y - th - 10)
+        tip.wm_geometry(f"+{tx}+{ty}")
+        self.tip = tip
+        Tooltip.current = self
+
+    def _hide(self):
+        if self.tip is not None:
+            try:
+                self.tip.destroy()
+            except tk.TclError:
+                pass
+            self.tip = None
+        if Tooltip.current is self:
+            Tooltip.current = None
+
+
+# What each control does, keyed by the text on it (buttons, checkboxes, tabs …).
+TIPS = {
+    # top
+    "Add template…": "Add your own P-touch label layout (.lbx). It must be linked to a database in "
+                     "P-touch Editor (File > Database > Connect); its fields become the table columns.",
+    "Open folder": "Open the template folder - drop .lbx files in there and they appear in the list.",
+    "Save preset…": "Save the table rows and batch settings under a name, to load again later.",
+    "Delete preset": "Delete the selected preset file.",
+    "🌙 Dark mode": "Switch between light and dark colours (remembered).",
+    # import bar
+    "📊 Import Excel / CSV…": "Load rows from an Excel (.xlsx) or CSV file. Columns are matched by their header "
+                              "names; a file with several jobs separated by title rows lets you pick sections.",
+    "🏷 Add P-touch template (.lbx)…": "Add your own P-touch label layout (.lbx) to the Template list. It must be "
+                                       "linked to a database in P-touch Editor (File > Database > Connect).",
+    "📋 Paste from Excel": "Paste cells copied in Excel (Ctrl+C there). Columns are filled left to right in table order.",
+    # batch settings
+    "Browse…": "Choose the folder generated label files are saved to.",
+    "By rack": "Print all labels of the first rack, then the next rack …",
+    "By row": "Print each row for every rack before moving to the next row.",
+    # table buttons
+    "↶ Undo": "Undo the last change to the table (Ctrl+Z).",
+    "↷ Redo": "Redo what was undone (Ctrl+Y).",
+    "Add": "Add an empty row at the end and start typing in it.",
+    "Iterate…": "Continue a series from the selected row(s): SW1.45 -> SW1.46, U01 -> U02 …, optionally counting "
+                "up the rack too (Ctrl+I).",
+    "Duplicate": "Copy the selected rows (Ctrl+D).",
+    "Delete": "Delete the selected rows (Del key).",
+    "Up": "Move the selected rows up (this is also the print order).",
+    "Down": "Move the selected rows down (this is also the print order).",
+    "Fill column…": "Write a pattern into one column of many rows, e.g. {rack}.SW1.{n} with a counter.",
+    "Paste from Excel": "Paste cells copied in Excel. Columns are filled left to right in table order.",
+    "Import file…": "Load rows from an Excel (.xlsx) or CSV file (columns matched by header name).",
+    "Clear": "Remove all rows (Undo brings them back).",
+    "✕": "Clear the search and show all rows again (Esc).",
+    # preview / bottom bar
+    "Label view": "Each label drawn the way it will print. Click a label to find its row.",
+    "List": "The labels as plain text, one line per label.",
+    "🖨 Print…": "Print straight to the label printer - every label, with cut options and a preview. "
+                "No P-touch Editor needed.",
+    "Generate labels": "Save a .lbx label file + its data (.csv) to the Save-to folder, for P-touch Editor.",
+    "Save labels as…": "Like Generate, but choose the file name and folder yourself.",
+    "Open in P-touch": "Open the label file you just made in P-touch Editor "
+                       "(in its Print window choose Database > All Records).",
+    "▾": "Open older label files, browse for any .lbx, or choose which P-touch Editor opens them.",
+    # print dialog
+    "Auto cut every": "Full cut after every N labels.",
+    "Half cut between labels (backing stays whole)": "Cuts the label but not the backing, so a run stays "
+                                                     "together and peels apart.",
+    "Chain printing (last label isn't fed/cut — saves tape)": "The last label stays in the printer and comes out "
+                                                              "with the next print - saves tape.",
+    "Trim tape after data (feed + cut extra tape at end)": "Feeds and cuts the leftover tape at the end of the job.",
+    "Teach cut settings…": "One-time setup for a new printer model: the printer's own settings window opens a few "
+                           "times and you tick one option each time, so the tool learns where its cut settings live.",
+    "Re-teach cut settings…": "Learn this printer model's cut settings again.",
+    "Printer preferences…": "Open the printer driver's own settings window (remembered for this printer).",
+    "Print": "Send the labels to the printer.",
+    "Cancel": "Close without printing.",
+}
+
+
+def attach_tips(root, extra=None):
+    """Give every widget with a known text (and any widget in `extra`) a hover tip."""
+    tips = dict(TIPS)
+    def walk(w):
+        try:
+            txt = str(w.cget("text"))
+        except (tk.TclError, AttributeError):
+            txt = ""
+        if txt in tips and not getattr(w, "_has_tip", False):
+            Tooltip(w, tips[txt])
+            w._has_tip = True
+        for c in w.winfo_children():
+            walk(c)
+    walk(root)
+    for w, text in (extra or {}).items():
+        if w is not None and not getattr(w, "_has_tip", False):
+            Tooltip(w, text)
+            w._has_tip = True
+
+
 class TableGrid:
     """Draws thin row and column lines over a ttk.Treeview (which has no grid lines
     of its own). The lines follow scrolling, resizing and column-width changes."""
@@ -1269,6 +1421,7 @@ class App(tk.Tk):
         self.last_lbx = None
         self._editor = None
         self._build()
+        self._main_tips()
         self._install_wheel()
         self.apply_theme(save=False)
         self.refresh_templates()
@@ -1308,6 +1461,19 @@ class App(tk.Tk):
         self.preset_cb.bind("<<ComboboxSelected>>", lambda e: self.load_preset())
         ttk.Button(r1, text="Save preset…", command=self.save_preset).pack(side="left", padx=2)
         ttk.Button(r1, text="Delete preset", command=self.delete_preset).pack(side="left", padx=2)
+
+        # --- Import bar: where to bring in external files, visible at first glance
+        imp = ttk.LabelFrame(top, text="📥 Import your files", padding=(8, 4), style="Import.TLabelframe")
+        imp.pack(fill="x", pady=(0, 6))
+        ttk.Button(imp, text="📊 Import Excel / CSV…", command=self.import_file,
+                   style="Import.TButton").pack(side="left", padx=(0, 6))
+        ttk.Button(imp, text="🏷 Add P-touch template (.lbx)…", command=self.add_template,
+                   style="Import.TButton").pack(side="left", padx=6)
+        ttk.Button(imp, text="📋 Paste from Excel", command=self.paste_rows,
+                   style="Import.TButton").pack(side="left", padx=6)
+        ttk.Label(imp, style="Hint.TLabel",
+                  text="Rows from a spreadsheet  •  your own P-touch label layout  •  cells copied in Excel").pack(
+            side="left", padx=10)
 
         g = ttk.LabelFrame(top, text="Batch settings", padding=6)
         g.pack(fill="x")
@@ -1389,6 +1555,9 @@ class App(tk.Tk):
         self.tree.bind("<Control-d>", lambda e: self.dup_rows())
         left.rowconfigure(1, weight=1)
         left.columnconfigure(0, weight=1)
+        self.empty_hint = ttk.Label(self.tree, style="Hint.TLabel", justify="center",
+                                    text="No labels yet.\n\nUse  📊 Import Excel / CSV…  or  📋 Paste from Excel  "
+                                         "above,\nload a Preset, or click Add below.")
 
         bf = FlowFrame(left, height=34)
         bf.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
@@ -1634,6 +1803,12 @@ class App(tk.Tk):
                              "-selectbackground", p["select"], "-selectforeground", p["selectfg"])
             except tk.TclError:
                 pass
+        # import bar stands out a little
+        st.configure("Import.TButton", font=("Segoe UI", 10, "bold"), padding=(10, 4))
+        st.configure("Import.TLabelframe.Label", font=("Segoe UI", 10, "bold"),
+                     foreground="#6fb0ff" if dark else "#1a5fb4")
+        Tooltip.colors = ({"bg": "#2b2c2f", "fg": "#e8eaed", "border": "#5f6368"} if dark else
+                          {"bg": "#ffffff", "fg": "#1f2328", "border": "#8c959f"})
         # table look (both themes): bigger rows, bold headings, stripes, grid lines
         st.configure("Data.Treeview", rowheight=24, font=("Segoe UI", 10))
         st.configure("Data.Treeview.Heading", font=("Segoe UI", 10, "bold"))
@@ -2303,6 +2478,8 @@ class App(tk.Tk):
 
         win.bind("<Return>", ok)
         ttk.Button(win, text="Add rows", command=ok).grid(row=5, column=0, columnspan=4, pady=8)
+        attach_tips(win, {ce: "How many new copies of the selected block to add.",
+                          cf: "Columns whose last number counts up (others are copied as they are)."})
         ce.focus_set()
         ce.selection_range(0, "end")
 
@@ -2330,6 +2507,46 @@ class App(tk.Tk):
         self.count_lbl.config(text=f"{len(recs)} labels from {len(rows)} row(s){extra}")
         self._recs = recs
         self._schedule_render()
+
+    def _main_tips(self):
+        """Hover info for the main window."""
+        tips = {
+            self.tpl_cb: "The label layout to fill. Every .lbx in the template folder is listed; "
+                         "its database fields become the table columns.",
+            self.preset_cb: "Saved batches for this template (Basic starter first). Picking one loads its rows "
+                            "and settings.",
+            self.rack_cb: "Print/generate just one rack from the range, or All racks.",
+            self.filter_ent: "Show only rows containing all the words typed (Ctrl+F). Generate and Print "
+                             "still use every row.",
+            self.tree: "One row per label. Double-click a cell to edit (Tab moves on). Click a column header "
+                       "to sort. Orange = switch port used twice, grey = spare / NOT USE.",
+            self.cv: "Preview of every label. Click one to select its row; wheel or touchpad to scroll.",
+            self.tpl_info: "Tape width, label length and number of fields of the selected template.",
+        }
+        # the batch-setting fields by their variables
+        for w in self.winfo_children():
+            pass
+        def find_entries(w, out):
+            for c in w.winfo_children():
+                try:
+                    var = str(c.cget("textvariable"))
+                except (tk.TclError, AttributeError):
+                    var = ""
+                if var:
+                    out.setdefault(var, c)
+                find_entries(c, out)
+            return out
+        by_var = find_entries(self, {})
+        for key, text in (("racks", "Racks to make labels for: 01-04, 12-09 (counts down) or 1,3,7. Rows with "
+                                    "{rack} repeat for each; {rack+1} = next rack (shared switch)."),
+                          ("rack_prefix", "Put in front of the rack number: R -> R01."),
+                          ("copies", "How many of each label. 2 = one for each end of the cable."),
+                          ("base_name", "File name for Generate (the .lbx and its _DATABASE_ .csv)."),
+                          ("out_dir", "Folder generated label files are saved to.")):
+            w = by_var.get(str(self.v[key]))
+            if w is not None:
+                tips[w] = text
+        attach_tips(self, tips)
 
     def _set_icon(self):
         """nulabel.ico for this window and every dialog (bundled inside the .exe)."""
@@ -2407,6 +2624,11 @@ class App(tk.Tk):
         """Stripe the table, grey out spare / NOT USE rows and flag duplicate switch ports."""
         if not self.tpl or not hasattr(self, "tree"):
             return
+        if hasattr(self, "empty_hint"):  # friendly pointer to the import buttons when the table is empty
+            if self.all_iids():
+                self.empty_hint.place_forget()
+            else:
+                self.empty_hint.place(relx=0.5, rely=0.45, anchor="center")
         nf = len(self.tpl.fields)
         key_col = 0  # first column = the switch port / outlet / identifier
         counts = {}
@@ -2933,6 +3155,11 @@ class App(tk.Tk):
             self.after(4000, lambda: self._check_print_job(printer, doc, tape_mm))
 
         win.bind("<Escape>", lambda e: win.destroy())
+        attach_tips(win, {pcb: "Which printer to use. Brother label printers are listed first; your choice is "
+                               "remembered.",
+                          sp_every: "Full cut after this many labels.",
+                          canvas: "The tape as it comes out of the printer: red = full cut, orange = half cut, "
+                                  "grey = no cut."})
         win.grab_set()
         load_cut_defaults()
         win.after(60, redraw)

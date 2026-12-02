@@ -20,11 +20,25 @@ cuts in between, previewed as the tape comes out.*
 
 Download **`nulabel.zip`** from the latest [Release](../../releases), extract the whole
 zip, and double-click **`nulabel.exe`**. Nothing to install.
-(Windows SmartScreen may warn the first time because the .exe isn't signed:
-*More info → Run anyway*.)
+
+### Avoiding the "Windows protected your PC" warning
+
+Windows shows it for programs that are **not code-signed** *and* were **downloaded**
+(browser, email, GitHub, a Teams chat download). Either of these avoids it:
+
+- **Unblock the zip before extracting:** right-click `nulabel.zip` → *Properties* →
+  tick **Unblock** → *OK* (or `Unblock-File nulabel.zip` in PowerShell), then extract.
+- **Share it without a download:** put the folder in a OneDrive / SharePoint / Teams-synced
+  folder or copy it from a network share — those copies aren't marked as downloaded.
+
+If it does appear: *More info → Run anyway* (once). Removing it for everyone needs the .exe
+signed with a code-signing certificate.
 
 ## What it does
 
+- **Import your files** — the bar at the top brings in rows from an **Excel / CSV** file,
+  your own **P-touch template (.lbx)**, or cells **pasted from Excel**.
+- **Hover help** — rest the mouse on any button, box or setting for a short explanation.
 - **Any database-linked `.lbx` template** — reads the template's merge fields and shows
   one column per field. Drop new templates in `template\` (or *Add template…*).
 - **Rack batches** — put `{rack}` in a cell and the row repeats for every rack in the
