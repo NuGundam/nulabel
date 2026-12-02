@@ -76,7 +76,7 @@ python source\nulabel.pyw
 ```
 
 ```powershell
-pyinstaller --onefile --windowed --name nulabel --icon source\nulabel.ico --add-data "source\nulabel.ico;." --hidden-import openpyxl source\nulabel.pyw
+pyinstaller --onefile --windowed --name nulabel --icon source\nulabel.ico --add-data "source\nulabel.ico;." --version-file source\version_info.txt --hidden-import openpyxl source\nulabel.pyw
 ```
 
 Copy `dist\nulabel.exe` next to `template\` and `presets\` (it finds those folders next to
