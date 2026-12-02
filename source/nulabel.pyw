@@ -42,8 +42,17 @@ else:
     HERE = os.path.dirname(os.path.abspath(__file__))
     if os.path.basename(HERE).lower() == "source":
         HERE = os.path.dirname(HERE)
-VERSION = "1.3.0"  # shown in the window title; keep source/version_info.txt in step
-BOX_OFF, BOX_ON, BOX_SOME = "☐", "☑", "▣"   # table tick boxes
+VERSION = "1.3.1"  # shown in the window title; keep source/version_info.txt in step
+BOX_OFF, BOX_ON = "☐", "☒"   # table tick boxes (ticked = X)
+BOX_SOME = BOX_OFF   # some rows ticked: the "N selected" count says how many
+TABLE_TIP = ("Select all ticks every row shown — untick to clear. Ticked rows are what Delete, Duplicate, "
+             "Iterate, Fill column and 'Print only the selected rows' work on.\n\n"
+             "Selecting: tick the ☐ boxes, or click a row; Ctrl+click adds/removes one row, "
+             "Shift+click selects a range, Alt+click selects every row with the same value "
+             "(e.g. all 'SUT 2'; Ctrl+Alt+click adds). Ctrl+A all, Esc none, Space ticks the "
+             "current row, Shift+↑/↓ extends, Ctrl+Shift+Home/End selects to the top/bottom.\n\n"
+             "Table: double-click a cell to edit (Tab moves on), click a column header to sort. "
+             "Orange = switch port used twice, grey = spare / NOT USE.")
 PRESET_DIR = os.path.join(HERE, "presets")
 LABELS_DIR = os.path.join(HERE, "Labels")
 TEMPLATE_DIR = os.path.join(HERE, "template")
@@ -1540,8 +1549,9 @@ class App(tk.Tk):
         self.sel_info = ttk.Label(sf, text="", style="Hint.TLabel")
         self.sel_info.pack(side="right", padx=(6, 0))
         self.all_var = tk.BooleanVar(value=False)
-        self.all_chk = ttk.Checkbutton(sf, text="Select all", variable=self.all_var,
-                                       command=lambda: self.select_all() if self.all_var.get() else self.select_none())
+        # a label rather than a Checkbutton so ticked shows ☒ (an X) like the table rows
+        self.all_chk = ttk.Label(sf, text=f"{BOX_OFF} Select all", cursor="hand2", font=("Segoe UI", 10))
+        self.all_chk.bind("<Button-1>", lambda e: (Tooltip.current and Tooltip.current._leave(), self.toggle_all()))
         self.all_chk.pack(side="right", padx=(10, 0))
         self._order = None        # full row order while a filter hides rows
         self._filter_job = None
@@ -2160,6 +2170,7 @@ class App(tk.Tk):
         full = bool(kids) and n_vis == len(kids)
         self.tree.heading("#0", text=BOX_ON if full else (BOX_SOME if n_vis else BOX_OFF))
         self.all_var.set(full)
+        self.all_chk.config(text=f"{BOX_ON if full else (BOX_SOME if n_vis else BOX_OFF)} Select all")
         self.sel_info.config(text=f"{len(sel)} selected" if sel else "")
 
     def select_all(self):
@@ -2642,15 +2653,8 @@ class App(tk.Tk):
             self.rack_cb: "Print/generate just one rack from the range, or All racks.",
             self.filter_ent: "Show only rows containing all the words typed (Ctrl+F). Generate and Print "
                              "still use every row.",
-            self.tree: "One row per label. Double-click a cell to edit (Tab moves on). Click a column header "
-                       "to sort. Orange = switch port used twice, grey = spare / NOT USE.\n\n"
-                       "Selecting: tick the ☐ boxes, or click a row; Ctrl+click adds/removes one row, "
-                       "Shift+click selects a range, Alt+click selects every row with the same value "
-                       "(e.g. all 'SUT 2'; Ctrl+Alt+click adds). Ctrl+A all, Esc none, Space ticks the "
-                       "current row, Shift+↑/↓ extends, Ctrl+Shift+Home/End selects to the top/bottom.",
-            self.all_chk: "Select (tick) every row shown — or untick to clear. Also Ctrl+A / Esc in the table, "
-                          "or the ☐ box in the table header. Selected rows are what Delete, Duplicate, "
-                          "Iterate, Fill column and 'Print only the selected rows' work on.",
+            self.all_chk: TABLE_TIP,
+            self.sel_info: TABLE_TIP,
             self.cv: "Preview of every label. Click one to select its row; wheel or touchpad to scroll.",
             self.tpl_info: "Tape width, label length and number of fields of the selected template.",
         }
