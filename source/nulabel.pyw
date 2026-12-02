@@ -234,8 +234,6 @@ class Tooltip:
 # What each control does, keyed by the text on it (buttons, checkboxes, tabs …).
 TIPS = {
     # top
-    "Add template…": "Add your own P-touch label layout (.lbx). It must be linked to a database in "
-                     "P-touch Editor (File > Database > Connect); its fields become the table columns.",
     "Open folder": "Open the template folder - drop .lbx files in there and they appear in the list.",
     "Save preset…": "Save the table rows and batch settings under a name, to load again later.",
     "Delete preset": "Delete the selected preset file.",
@@ -261,8 +259,6 @@ TIPS = {
     "Up": "Move the selected rows up (this is also the print order).",
     "Down": "Move the selected rows down (this is also the print order).",
     "Fill column…": "Write a pattern into one column of many rows, e.g. {rack}.SW1.{n} with a counter.",
-    "Paste from Excel": "Paste cells copied in Excel. Columns are filled left to right in table order.",
-    "Import file…": "Load rows from an Excel (.xlsx) or CSV file (columns matched by header name).",
     "Clear": "Remove all rows (Undo brings them back).",
     "✕": "Clear the search and show all rows again (Esc).",
     # preview / bottom bar
@@ -1445,7 +1441,6 @@ class App(tk.Tk):
         self.tpl_cb = ttk.Combobox(r0, textvariable=self.tpl_var, width=34, state="readonly")
         self.tpl_cb.pack(side="left", padx=4)
         self.tpl_cb.bind("<<ComboboxSelected>>", lambda e: self._template_picked())
-        ttk.Button(r0, text="Add template…", command=self.add_template).pack(side="left", padx=2)
         ttk.Button(r0, text="Open folder", command=lambda: os.startfile(TEMPLATE_DIR)).pack(side="left", padx=2)
         ttk.Checkbutton(r0, text="🌙 Dark mode", variable=self.dark,
                         command=self.apply_theme).pack(side="right", padx=4)
@@ -1565,8 +1560,7 @@ class App(tk.Tk):
         self.redo_btn = bf.add(ttk.Button(bf, text="↷ Redo", command=self.redo, state="disabled"), gap=14)
         for txt, cmd in (("Add", self.add_row), ("Iterate…", self.iterate_dialog), ("Duplicate", self.dup_rows),
                          ("Delete", self.del_rows), ("Up", lambda: self.move(-1)), ("Down", lambda: self.move(1)),
-                         ("Fill column…", self.fill_dialog), ("Paste from Excel", self.paste_rows),
-                         ("Import file…", self.import_file), ("Clear", self.clear_rows)):
+                         ("Fill column…", self.fill_dialog), ("Clear", self.clear_rows)):
             bf.add(ttk.Button(bf, text=txt, command=cmd))
         self._undo, self._redo = [], []
         self.bind_all("<Control-z>", lambda e: self._key_undo(self.undo))
@@ -1851,7 +1845,7 @@ class App(tk.Tk):
             self.tpl_var.set(pick)
             self.load_template(pick, keep_rows=False)
         else:
-            self.say("No templates found. Use 'Add template…' to add a .lbx file.", ok=False)
+            self.say("No templates found. Use '🏷 Add P-touch template (.lbx)…' in the Import bar.", ok=False)
 
     def load_template(self, name, keep_rows=True):
         path = os.path.join(TEMPLATE_DIR, name + ".lbx")

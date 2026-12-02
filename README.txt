@@ -22,8 +22,10 @@ How to use
      Device, Dev Port. Each row in the table is one label.
   2. Fill in the rows:
        - Double-click a cell to edit it, Tab to move to the next cell
-       - Paste from Excel: copy cells in the same column order, then paste
-       - Import file: pull rows from an existing .xlsx/.csv database
+       - 📋 Paste from Excel (Import bar, or Ctrl+V in the table): copy cells
+         in the same column order, then paste
+       - 📊 Import Excel / CSV (Import bar): pull rows from an existing
+         .xlsx/.csv database
          (columns matched by header name)
        - Fill column: write a pattern into many rows, e.g. {rack}.SW1.{n}
   3. Rack batches: put {rack} in a cell and that row repeats for every rack
@@ -109,7 +111,8 @@ Adding a new label type (future templates)
   1. Design the label in P-touch Editor.
   2. File > Database > Connect to any Excel file, and link each text object
      to a column (the column headers become the field names).
-  3. Save the .lbx, then click "Add template…" in the tool (or drop it in
+  3. Save the .lbx, then click "Add P-touch template (.lbx)…" in the
+     Import bar (or drop it in
      the template\ folder). Its fields show up as columns automatically.
   A template with no database link can't be batched. The tool says so.
 
