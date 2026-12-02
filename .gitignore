@@ -1,0 +1,13 @@
+# per-user / generated
+settings.json
+Labels/
+printer_profiles/*.json
+!printer_profiles/.gitkeep
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+# the program itself is shipped as a GitHub Release, not committed
+*.exe
+*.zip

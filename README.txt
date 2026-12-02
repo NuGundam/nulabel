@@ -1,0 +1,136 @@
+CABLE WRAP & LABEL BATCH TOOL
+=============================
+Makes Brother P-touch label batches from any database-linked .lbx template.
+Nothing to install: copy this whole folder anywhere and double-click
+"Cable Wrap Tool.exe". You only need P-touch Editor to print.
+
+Folder contents
+  Cable Wrap Tool.exe   the program
+  template\             label layouts. Every .lbx in here shows in the Template list
+                        (cat6wrap, qsfp_switch_flag, PX3-5905V TopFeed, num)
+  presets\              saved batches (.json), shared with whoever copies the folder
+  Labels\               generated .lbx + _DATABASE_*.csv files go here
+  source\               Python source code (only needed to change the tool)
+
+How to use
+  1. Pick a Template. The table shows one column per field in that label,
+     e.g. cat6wrap = PORT, Device; qsfp_switch_flag = SW Port, Location,
+     Device, Dev Port. Each row in the table is one label.
+  2. Fill in the rows:
+       - Double-click a cell to edit it, Tab to move to the next cell
+       - Paste from Excel: copy cells in the same column order, then paste
+       - Import file: pull rows from an existing .xlsx/.csv database
+         (columns matched by header name)
+       - Fill column: write a pattern into many rows, e.g. {rack}.SW1.{n}
+  3. Rack batches: put {rack} in a cell and that row repeats for every rack
+     in the Racks box (01-04, 12-09 counts down, or 1,3,7).
+       {rack}   -> R01   (Rack prefix + number)
+       {rackno} -> 01
+       {rack+1} -> R02 (next rack), {rack-1} -> previous rack: for one
+                 switch shared by two racks, e.g. PORT {rack}.SW1.46 with
+                 Device {rack+1}.PM.01 gives R01.SW1.46 -> R02.PM.01.
+       {n}      -> counter in Fill column; {n:02} -> 01, 02, ...
+     Print: pick one rack (e.g. R03) to print just that rack, or All racks.
+     A single rack adds _R03 to the file name.
+     Iterate… (Ctrl+I) continues a series from the selected row(s):
+       {rack}.SW1.47 -> SW1.48, SW1.49 …  Tick which columns count up.
+       Select several rows (e.g. ports 21-24) to repeat the block as 25-28.
+       Tick "Count up the rack too" to step the rack as well:
+         R11.SW1.1 -> R12.SW1.2 -> R13.SW1.3 (untick the port column to
+         keep the port and only change the rack). Rows with {rack} become
+         fixed racks from the start rack you choose (R01, R02, R03 ...).
+     Undo / Redo (Ctrl+Z / Ctrl+Y) cover every change to the table.
+     Table colours: alternating stripes and grid lines for easy reading;
+     rows whose devices are all NOT USE / spare / empty are grey italic;
+     a switch port used twice is shown in bold orange so duplicates stand out.
+     Search (Ctrl+F) above the table shows only rows containing all the
+     words you type (e.g. "BMC U13"). Esc or ✕ clears it. The search only
+     hides rows on screen: Generate and the preview still use every row.
+     Click a column header to sort by it (SW1.2 before SW1.10); click again
+     for Z→A. Sorting changes the print order too. Ctrl+Z undoes it.
+     Picking a template loads its preset automatically (the one you used
+     last for that template); its presets are listed first in Preset.
+  4. Copies per label: 2 = one per cable end.
+     Preview > Label view draws every label the way P-touch shows it.
+     Zoom with the Zoom box. Click a label to jump to its row, or select
+     rows to highlight their labels. The List tab shows the plain text.
+  5. EASIEST: click "🖨 Print…" to print straight to the label printer —
+     no P-touch Editor needed. Pick the printer (Brother labelers are listed
+     first and your choice is remembered), choose All labels or Only the
+     selected rows, and Print. Every label prints; nothing to set to
+     "All Records". Load the tape width shown in the window.
+     Cutting (in the Print window, for this print only):
+       Auto cut every N labels  - full cut after every N labels
+       Half cut                 - cuts the label but not the backing, so a
+                                  run stays together and peels apart
+       Chain printing           - the last label isn't fed/cut (saves tape;
+                                  it comes out with the next print)
+       Trim tape after data     - feeds and cuts the extra tape at the end
+     Other P-touch printers: the tool asks each printer's driver which tape
+     sizes it has and picks the one matching the label (it warns if that
+     printer can't take the tape, e.g. 36 mm on a 24 mm model).
+     Cut options are built in for the PT-P910BT. For another model, click
+     "Teach cut settings…" once in the Print window: the printer's own
+     settings window opens 6 times and you tick one option each time (about
+     a minute, nothing prints). The result is saved in printer_profiles\
+     next to the program, so everyone using this folder / zip gets it.
+     Options a model doesn't have are greyed out. Non-Brother printers print
+     the labels on their own page size; cutting is up to that printer.
+     "Printer preferences…" still opens the driver's own settings
+     (remembered per printer) for anything else.
+     The right side of the Print window is a live preview of the tape as
+     it comes out, with cut (red ✂), half-cut (orange) and no-cut (grey)
+     lines between labels, and how many cut pieces you'll get.
+     Or: Generate labels > Open in P-touch > Print.
+     IMPORTANT: in P-touch's Print window, under Database choose
+     "All Records". P-touch starts on "Current Record" every time, which
+     prints only ONE label (easy to miss on the long PX3 PDU labels).
+     Generate labels saves into the Save-to folder using File name.
+     Save labels as… lets you pick the name and folder each time.
+     Open in P-touch opens the label you just made. The ▾ next to it lists
+     recent label files (newest first) to open an older version, Browse…
+     for any .lbx, and "Open with" to pick which P-touch Editor opens them
+     (Windows default, an installed version, or any program you choose).
+  Save preset… saves the table + batch settings under a name. If the name
+  already exists it asks before replacing it, and the saved preset becomes
+  the one that loads next time you pick that template.
+
+Presets included
+  Basic - <template>      a small starter preset for every template, always
+                          listed first in Preset. A template added later gets
+                          one automatically (one empty row to fill in).
+
+Adding a new label type (future templates)
+  1. Design the label in P-touch Editor.
+  2. File > Database > Connect to any Excel file, and link each text object
+     to a column (the column headers become the field names).
+  3. Save the .lbx, then click "Add template…" in the tool (or drop it in
+     the template\ folder). Its fields show up as columns automatically.
+  A template with no database link can't be batched. The tool says so.
+
+Notes
+  - Scrolling: the mouse wheel and two-finger touchpad scrolling work over
+    whatever the pointer is on (table, Label view, print preview, lists).
+  - Window size, position and the table/preview split are remembered
+    when you close the tool (default split 60 % table / 40 % preview).
+  - Dark mode: tick "Dark mode" at the top right. The choice is saved in
+    settings.json in this folder, so each copy of the folder remembers its own.
+    Label previews stay white, like the real tape.
+  - Each .lbx is linked to its _DATABASE_ .csv by full path. If you move
+    the files after generating, P-touch asks you to find the database again.
+    Generating again in the new place is easier.
+  - The label data is saved as a .csv (not .xlsx) on purpose: P-touch Editor
+    needs extra Microsoft software (32-bit Access Runtime) to read .xlsx, so
+    on many PCs an .xlsx-linked label pops up "Open Database". CSV opens
+    on any PC. Labels made with an older version of this tool (.xlsx) should
+    be generated again.
+  - Close the _DATABASE_ .csv in Excel before generating again under the same name.
+  - Windows may show a SmartScreen warning the first time, because the .exe
+    is not signed. Click "More info" then "Run anyway".
+  - Command line: "Cable Wrap Tool.exe" --batch "<preset name>"
+    generates a preset into Labels\ without opening the window.
+
+Rebuilding the .exe after changing source\cable_wrap_tool.pyw
+  pip install pyinstaller openpyxl
+  pyinstaller --onefile --windowed --name "Cable Wrap Tool" source\cable_wrap_tool.pyw
+  then copy dist\Cable Wrap Tool.exe into this folder.

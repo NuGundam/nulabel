@@ -1,0 +1,41 @@
+{
+ "template": "qsfp_switch_flag",
+ "basic": true,
+ "settings": {
+  "rack_prefix": "R",
+  "order": "rack",
+  "racks": "",
+  "copies": "1",
+  "base_name": "qsfp_basic"
+ },
+ "rows": [
+  {
+   "SW Port": "SW1.01",
+   "Location": "U01",
+   "Device": "SUT 1",
+   "Dev Port": "NIC1.P0",
+   "Note": ""
+  },
+  {
+   "SW Port": "SW1.02",
+   "Location": "U01",
+   "Device": "SUT 1",
+   "Dev Port": "NIC2.P0",
+   "Note": ""
+  },
+  {
+   "SW Port": "SW1.03",
+   "Location": "U05",
+   "Device": "SUT 2",
+   "Dev Port": "NIC1.P0",
+   "Note": ""
+  },
+  {
+   "SW Port": "SW1.04",
+   "Location": "U05",
+   "Device": "SUT 2",
+   "Dev Port": "NIC2.P0",
+   "Note": ""
+  }
+ ]
+}

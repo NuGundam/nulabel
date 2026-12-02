@@ -1,0 +1,3311 @@
+"""
+Cable Wrap & Label Batch Tool
+-----------------------------
+Builds Brother P-touch label batches for ANY .lbx template that is linked to a
+database (P-touch Editor: File > Database > Connect).  The tool reads the
+template's merge fields and shows one column per field.  Each row in the table
+is one label.
+
+Batching
+  * Put {rack} in any cell and the row is repeated for every rack in the
+    Racks box ({rack} -> R01, {rackno} -> 01). {rack+1} / {rack-1} = the next /
+    previous rack, for gear shared between racks (one switch serving two racks).
+  * "Copies per label" repeats each label (2 = one per cable end).
+  * "Fill column..." writes patterns like {rack}.SW1.{n} with a counter.
+
+Output: a .csv database plus a copy of the template linked to it.  Open the
+.lbx in P-touch Editor and use File > Print > All Records.
+
+Templates live in the template\\ folder next to the program; drop new .lbx
+files there and they appear in the list.
+"""
+import csv
+import json
+import os
+import re
+import shutil
+import sys
+import zipfile
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+
+try:
+    import openpyxl
+except ImportError:  # pragma: no cover
+    openpyxl = None
+
+# Everything is relative to the tool's own folder, so the folder can be copied
+# anywhere. Frozen (.exe): folder of the exe. Script in source\: folder above.
+if getattr(sys, "frozen", False):
+    HERE = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    HERE = os.path.dirname(os.path.abspath(__file__))
+    if os.path.basename(HERE).lower() == "source":
+        HERE = os.path.dirname(HERE)
+PRESET_DIR = os.path.join(HERE, "presets")
+LABELS_DIR = os.path.join(HERE, "Labels")
+TEMPLATE_DIR = os.path.join(HERE, "template")
+NOTE = "Note"  # extra, non-printing column
+
+
+# ------------------------------------------------------------- templates ----
+class Template:
+    """Reads the merge fields and tape info out of a .lbx file."""
+
+    def __init__(self, path):
+        self.path = path
+        self.name = os.path.splitext(os.path.basename(path))[0]
+        with zipfile.ZipFile(path) as z:
+            self.xml = z.read("label.xml").decode("utf-8")
+        db = re.search(r"<database:database\b[^>]*>", self.xml)
+        self.has_db = db is not None
+        self.has_header = True
+        if db:
+            m = re.search(r'containsFieldName="(\w+)"', db.group())
+            self.has_header = not (m and m.group(1) == "false")
+        raw = re.findall(r'<database:dbMergeFieldStyle\b[^>]*\bfieldName="([^"]*)"', self.xml)
+        if not raw:  # older files: fall back to the objects' merge names
+            raw = re.findall(r'dbMergeFieldStyleName="([^"]*)"', self.xml)
+        seen, fields = set(), []
+        for f in raw:
+            if f and f not in seen:
+                seen.add(f)
+                fields.append(f)
+        self.fields = self._nice_order(fields)
+        p = re.search(r'<style:paper\b[^>]*>', self.xml)
+        self.info = ""
+        if p:
+            g = lambda a: float(re.search(a + r'="([\d.]+)pt"', p.group()).group(1))
+            try:
+                tape, length = g("width"), g("height")  # P-touch: width = tape
+                self.info = f"Tape {tape / 72 * 25.4:.0f} mm, label {length / 72 * 25.4:.0f} mm"
+            except (AttributeError, ValueError):
+                pass
+
+    @staticmethod
+    def _nice_order(fields):
+        # 'Outlet F', 'PSU E', ... -> group by trailing letter A..Z, keep order
+        def key(item):
+            i, f = item
+            parts = f.rsplit(" ", 1)
+            suf = parts[1] if len(parts) == 2 and len(parts[1]) == 1 else ""
+            return (suf, i)
+        if sum(1 for f in fields if re.search(r" [A-Z]$", f)) >= len(fields) * 0.8 and len(fields) > 3:
+            return [f for _, f in sorted(enumerate(fields), key=key)]
+        return fields
+
+
+def list_templates():
+    os.makedirs(TEMPLATE_DIR, exist_ok=True)
+    return sorted(f for f in os.listdir(TEMPLATE_DIR) if f.lower().endswith(".lbx"))
+
+
+# ----------------------------------------------------------------- logic ----
+def parse_racks(text, pad=2):
+    """'01-04' -> [01..04]; '12-09' -> [12..09]; '1,3,7-8' ok."""
+    racks = []
+    for part in re.split(r"[,\s;]+", text.strip()):
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d+)\s*-\s*(\d+)", part)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            step = 1 if b >= a else -1
+            racks += [str(n).zfill(pad) for n in range(a, b + step, step)]
+        elif part.isdigit():
+            racks.append(part.zfill(pad))
+        else:
+            racks.append(part)
+    return racks
+
+
+def apply_counter(pattern, n):
+    """{n} -> 5, {n:02} or {n:2} -> 05, {n:03} -> 005."""
+    return re.sub(r"\{n(?::0?(\d+))?\}", lambda m: str(n).zfill(int(m.group(1) or 0)), pattern)
+
+
+def bump_number(text, by):
+    """Add `by` to the last number in text, keeping zero padding: U01 -> U02, SW1.9 -> SW1.10."""
+    m = None
+    for m in re.finditer(r"\d+", text):
+        pass
+    if not m:
+        return text
+    old = m.group()
+    new = str(max(0, int(old) + by))
+    if old.startswith("0") and len(old) > 1:
+        new = new.zfill(len(old))
+    return text[:m.start()] + new + text[m.end():]
+
+
+def natural_key(value):
+    """Sort like a person: SW1.2 before SW1.10, blanks last, case ignored."""
+    v = str(value).strip()
+    parts = tuple((0, int(t), "") if t.isdigit() else (1, 0, t.lower()) for t in re.split(r"(\d+)", v) if t)
+    return (v == "", parts)
+
+
+def bump_rack(text, by, prefix="R"):
+    """Add `by` to the rack number written as <prefix><digits> (R01 -> R02),
+    keeping zero padding. Only a token starting a word is touched, so U01 or
+    SW1 are left alone."""
+    if not prefix:
+        return text
+    m = re.search(r"(?<![A-Za-z0-9])" + re.escape(prefix) + r"(\d+)", text)
+    if not m:
+        return text
+    old = m.group(1)
+    new = str(max(0, int(old) + by)).zfill(len(old))
+    return text[:m.start(1)] + new + text[m.end(1):]
+
+
+class TableGrid:
+    """Draws thin row and column lines over a ttk.Treeview (which has no grid lines
+    of its own). The lines follow scrolling, resizing and column-width changes."""
+
+    def __init__(self, tree):
+        self.tree = tree
+        self.color = "#d0d7de"
+        self.lines = []
+        self._job = None
+        tree.bind("<Configure>", lambda e: self.schedule(), add="+")
+        tree.bind("<B1-Motion>", lambda e: self.schedule(), add="+")       # dragging a column edge
+        tree.bind("<ButtonRelease-1>", lambda e: self.schedule(), add="+")
+        tree.bind("<MouseWheel>", lambda e: self.schedule(), add="+")
+        tree.bind("<KeyRelease>", lambda e: self.schedule(), add="+")
+        for seq in ("<<TreeviewOpen>>", "<<TreeviewSelect>>"):
+            tree.bind(seq, lambda e: self.schedule(), add="+")
+        self._wrap_scroll("xscrollcommand")
+        self._wrap_scroll("yscrollcommand")
+
+    def _wrap_scroll(self, opt):
+        """Redraw whenever the tree scrolls (the scrollbars are told via these options)."""
+        def wrap(*args):
+            cb = getattr(self, "_" + opt, None)
+            if cb:
+                cb(*args)
+            self.schedule()
+        self.tree.after_idle(lambda: self._hook(opt, wrap))
+
+    def _hook(self, opt, wrap):
+        cur = self.tree.cget(opt)
+        if cur:
+            parts = self.tree.tk.splitlist(cur)  # e.g. (".!frame.!scrollbar", "set")
+            setattr(self, "_" + opt, lambda *a, c=parts: self.tree.tk.call(*c, *a))
+        name = self.tree.register(wrap)
+        self.tree.configure(**{opt: name})
+
+    def set_color(self, color):
+        self.color = color
+        for ln in self.lines:
+            ln.configure(background=color)
+        self.schedule()
+
+    def schedule(self):
+        if self._job:
+            self.tree.after_cancel(self._job)
+        self._job = self.tree.after(30, self.draw)
+
+    def _line(self, i):
+        while len(self.lines) <= i:
+            self.lines.append(tk.Frame(self.tree, background=self.color, width=1, height=1, bd=0,
+                                       highlightthickness=0))
+        return self.lines[i]
+
+    def draw(self):
+        self._job = None
+        t = self.tree
+        try:
+            w, h = t.winfo_width(), t.winfo_height()
+            cols = [c for c in t["displaycolumns"]] if t["displaycolumns"] != ("#all",) else list(t["columns"])
+        except tk.TclError:
+            return
+        if cols == ["#all"]:
+            cols = list(t["columns"])
+        kids = t.get_children()
+        top_item = t.identify_row(30) if kids else ""
+        first = t.bbox(kids[0]) if kids else ""
+        # heading height = y of the first visible row (or a sensible default)
+        vis = [k for k in kids if t.bbox(k)]
+        if vis:
+            bx = t.bbox(vis[0])
+            head, rowh = bx[1], bx[3]
+        else:
+            head, rowh = 25, 22
+        n = 0
+        # column lines
+        total = sum(int(t.column(c, "width")) for c in cols)
+        x0 = -int(round(t.xview()[0] * total)) if total else 0
+        x = x0
+        bottom = head + rowh * len(vis) if vis else head
+        for c in cols[:-1]:
+            x += int(t.column(c, "width"))
+            if 0 < x < w:
+                self._line(n).place(x=x - 1, y=head, width=1, height=max(0, min(h, bottom) - head))
+                n += 1
+        # row lines (under each visible row)
+        right = min(w, x0 + total)
+        for i in range(1, len(vis) + 1):
+            y = head + rowh * i - 1
+            if y >= h:
+                break
+            self._line(n).place(x=0, y=y, width=max(0, right), height=1)
+            n += 1
+        for ln in self.lines[n:]:
+            ln.place_forget()
+
+
+class FlowFrame(ttk.Frame):
+    """Lays its widgets out left to right and wraps onto new lines when the
+    window is too narrow, so no button is ever cut off."""
+
+    def __init__(self, master, **kw):
+        super().__init__(master, **kw)
+        self._items = []
+        self._last_width = 0
+        self.bind("<Configure>", self._on_configure)
+
+    def add(self, widget, gap=4):
+        self._items.append((widget, gap))
+        return widget
+
+    def _on_configure(self, e):
+        if e.width != self._last_width:
+            self._last_width = e.width
+            self.reflow()
+
+    def reflow(self):
+        width = max(self.winfo_width(), 50)
+        x = y = line_h = 0
+        for w, gap in self._items:
+            rw, rh = w.winfo_reqwidth(), w.winfo_reqheight()
+            if x and x + rw > width:
+                x, y = 0, y + line_h + 4
+                line_h = 0
+            w.place(x=x, y=y)
+            x += rw + gap
+            line_h = max(line_h, rh)
+        h = y + line_h + 2
+        if int(self.cget("height") or 0) != h:
+            self.configure(height=h)
+
+
+_RACK_TOKEN = re.compile(r"\{rack(no)?\s*([+-]\s*\d+)?\}")
+
+
+def resolve_rack(text, rack, prefix):
+    """Fill rack placeholders for one rack:
+       {rack} -> R01   {rackno} -> 01   {rack+1} -> R02   {rack-1} -> R00   {rackno+1} -> 02
+    The offsets are for shared gear, e.g. one switch in rack 01 serving racks 01 and 02."""
+    def sub(m):
+        num = rack
+        if m.group(2) and str(rack).isdigit():
+            num = str(max(0, int(rack) + int(m.group(2).replace(" ", "")))).zfill(len(str(rack)))
+        return num if m.group(1) else f"{prefix}{num}"
+    return _RACK_TOKEN.sub(sub, text)
+
+
+def build_records(fields, rows, racks_text, prefix, copies, order="rack"):
+    """rows: list of dicts keyed by field (+ Note). Returns list of dicts."""
+    copies = max(1, int(copies))
+    racks = parse_racks(racks_text)
+    uses_rack = lambda row: any("{rack" in str(row.get(f, "")) for f in fields)
+    idx = {id(r): i for i, r in enumerate(rows)}
+    out = []
+
+    def emit(row, rack):
+        rec = {"_row": idx[id(row)]}
+        for f in fields:
+            v = str(row.get(f, ""))
+            if rack is not None:
+                v = resolve_rack(v, rack, prefix)
+            rec[f] = v
+        rec["Rack"] = f"{prefix}{rack}" if rack is not None else ""
+        rec[NOTE] = row.get(NOTE, "")
+        for c in range(copies):
+            out.append(dict(rec, Copy=c + 1))
+
+    if order == "row":
+        for row in rows:
+            for rk in (racks if uses_rack(row) and racks else [None]):
+                emit(row, rk)
+    else:
+        for rk in (racks or [None]):
+            for row in rows:
+                if uses_rack(row):
+                    emit(row, rk)
+                elif rk is None or rk == racks[0]:
+                    emit(row, None)  # rows without {rack} only once
+    return out
+
+
+def write_outputs(records, template, out_dir, base_name):
+    if not template.has_db or not template.fields:
+        raise RuntimeError("This template is not linked to a database, so it has "
+                           "no fields to fill.\nIn P-touch Editor: File > Database > "
+                           "Connect, link the text objects to columns, save, and try again.")
+    os.makedirs(out_dir, exist_ok=True)
+    # The database is a CSV, not .xlsx: P-touch Editor 5.4.017+ / 6 can only read
+    # .xlsx when Microsoft's 32-bit Access Runtime is installed, so on many PCs an
+    # .xlsx link pops up "Open Database". CSV works everywhere (Brother FAQ
+    # faqp00100635). Excel still opens the CSV for viewing/editing.
+    db_name = f"_DATABASE_{base_name}.csv"
+    db_path = os.path.join(out_dir, db_name)
+    lbx = os.path.join(out_dir, f"{base_name}.lbx")
+
+    cols = list(template.fields) + ["Rack", "Copy", NOTE]
+    with open(db_path, "w", encoding="utf-8-sig", newline="") as f:  # BOM: Excel + P-touch read UTF-8 correctly
+        w = csv.writer(f)
+        w.writerow(cols)  # always a header row, so fields match by name (F1 for header-less templates too)
+        for r in records:
+            w.writerow([r.get(c, "") for c in cols])
+
+    with zipfile.ZipFile(template.path) as src:
+        others = {n: src.read(n) for n in src.namelist() if n != "label.xml"}
+    label = template.xml
+    esc = lambda v: (v.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;"))
+    win = esc(os.path.normpath(db_path))
+    label = re.sub(r'databasePath="[^"]*"', lambda m: f'databasePath="{win}"', label)
+    label = re.sub(r'currentRecord="\d+"', 'currentRecord="1"', label)
+    # CSV links use the file name as the table name (that is what P-touch writes itself)
+    label = re.sub(r'mergeTable="[^"]*"', lambda m: f'mergeTable="{esc(db_name)}"', label)
+    label = re.sub(r'containsFieldName="\w+"', 'containsFieldName="true"', label)
+    widths = "256 510 " + " ".join("1500" for _ in cols)
+    label = re.sub(r'cellWidths="[^"]*"', lambda m: f'cellWidths="{widths}"', label)
+    fields = "".join(f'<database:dbField fieldName="{esc(c)}" joinedField="false" removeEmptyLine="false"/>'
+                     for c in cols)
+    tables = f'<database:dbTables><database:dbTable name="{esc(db_name)}">{fields}</database:dbTable></database:dbTables>'
+    if re.search(r"<database:dbTables\s*/>|<database:dbTables>.*?</database:dbTables>", label, re.S):
+        label = re.sub(r"<database:dbTables\s*/>|<database:dbTables>.*?</database:dbTables>",
+                       lambda m: tables, label, flags=re.S)
+    else:
+        label = label.replace("</database:database>", tables + "</database:database>", 1)
+    with zipfile.ZipFile(lbx, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("label.xml", label.encode("utf-8"))
+        for n, data in others.items():
+            z.writestr(n, data)
+    return lbx, db_path
+
+
+def read_table_file(path, fields, has_header=True):
+    """Import rows from .xlsx/.csv. Columns matched by header name, else by position."""
+    rows = []
+    if path.lower().endswith((".xlsx", ".xlsm")):
+        try:
+            wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        except PermissionError:  # open in Excel / OneDrive lock -> read a copy
+            import tempfile
+            tmp = os.path.join(tempfile.mkdtemp(), os.path.basename(path))
+            shutil.copy2(path, tmp)
+            wb = openpyxl.load_workbook(tmp, read_only=True, data_only=True)
+        data = [list(r) for r in wb.active.iter_rows(values_only=True)]
+    else:
+        with open(path, newline="", encoding="utf-8-sig") as f:
+            data = list(csv.reader(f))
+    if not data:
+        return rows
+    head = [str(h).strip() if h is not None else "" for h in data[0]]
+    by_name = {f: head.index(f) for f in fields if f in head}
+    if by_name:
+        idx, body = by_name, data[1:]
+    else:
+        idx, body = {f: i for i, f in enumerate(fields)}, data
+    note_i = head.index(NOTE) if NOTE in head else None
+    for r in body:
+        if r is None or all(v in (None, "") for v in r):
+            continue
+        row = {f: ("" if i >= len(r) or r[i] is None else str(r[i])) for f, i in idx.items()}
+        if note_i is not None and note_i < len(r) and r[note_i] is not None:
+            row[NOTE] = str(r[note_i])
+        rows.append(row)
+    return rows
+
+
+# -------------------------------------------------------------- renderer ----
+import xml.etree.ElementTree as ET
+import tkinter.font as tkfont
+
+_NS = {
+    "pt": "http://schemas.brother.info/ptouch/2007/lbx/main",
+    "style": "http://schemas.brother.info/ptouch/2007/lbx/style",
+    "text": "http://schemas.brother.info/ptouch/2007/lbx/text",
+    "draw": "http://schemas.brother.info/ptouch/2007/lbx/draw",
+    "image": "http://schemas.brother.info/ptouch/2007/lbx/image",
+    "barcode": "http://schemas.brother.info/ptouch/2007/lbx/barcode",
+    "table": "http://schemas.brother.info/ptouch/2007/lbx/table",
+}
+
+
+def _pt(v, default=0.0):
+    try:
+        return float(str(v).replace("pt", ""))
+    except (TypeError, ValueError):
+        return default
+
+
+def _q(tag):
+    p, n = tag.split(":")
+    return f"{{{_NS[p]}}}{n}"
+
+
+class LabelRenderer:
+    """Draws a .lbx layout on a Tk canvas the way P-touch Editor shows it,
+    with merge fields replaced by a record's values. Supports text (fonts,
+    alignment, shrink-to-fit, reversal, rotation), tables, frames, lines and
+    shapes; images and barcodes are drawn as placeholders."""
+
+    def __init__(self, xml_text):
+        root = ET.fromstring(xml_text)
+        paper = root.find(".//style:paper", _NS)
+        w, h = _pt(paper.get("width")), _pt(paper.get("height"))
+        self.landscape = paper.get("orientation") == "landscape"
+        self.tape_pt, self.length_pt = w, h            # P-touch: width = tape, height = label length
+        try:
+            self.paper_format = int(paper.get("format", "0"))  # driver form id, e.g. 259 = 12 mm tape
+        except ValueError:
+            self.paper_format = 0
+        # Object coordinates are in display space: landscape shows length across.
+        self.W, self.H = (h, w) if self.landscape else (w, h)
+        self.ops = []
+        objs = root.find(".//pt:objects", _NS)
+        if objs is not None:
+            for el in objs:
+                self._parse(el)
+        self._fonts = {}
+
+    # ---- parsing
+    @staticmethod
+    def _style(el):
+        os_ = el.find("pt:objectStyle", _NS)
+        if os_ is None:
+            return None
+        pen = os_.find("pt:pen", _NS)
+        brush = os_.find("pt:brush", _NS)
+        exp = os_.find("pt:expanded", _NS)
+        return {
+            "x": _pt(os_.get("x")), "y": _pt(os_.get("y")),
+            "w": _pt(os_.get("width")), "h": _pt(os_.get("height")),
+            "angle": int(_pt(os_.get("angle"))),
+            "back": os_.get("backColor", "#FFFFFF"),
+            "pen": None if pen is None or pen.get("style") == "NULL" else
+                   (max(_pt(pen.get("widthX"), 0.5), 0.3), pen.get("color", "#000000")),
+            "brush": None if brush is None or brush.get("style") in (None, "NULL") else brush.get("color", "#000000"),
+            "field": exp.get("dbMergeFieldStyleName") if exp is not None else None,
+            "name": exp.get("objectName", "") if exp is not None else "",
+        }
+
+    def _parse_text(self, el):
+        st = self._style(el)
+        if st is None:
+            return
+        fi = el.find("text:ptFontInfo", _NS)
+        lf = fi.find("text:logFont", _NS) if fi is not None else None
+        fe = fi.find("text:fontExt", _NS) if fi is not None else None
+        ctl = el.find("text:textControl", _NS)
+        al = el.find("text:textAlign", _NS)
+        ts = el.find("text:textStyle", _NS)
+        data = el.find("pt:data", _NS)
+        st.update({
+            "kind": "text",
+            "text": data.text if data is not None and data.text else "",
+            "font": lf.get("name", "Arial") if lf is not None else "Arial",
+            "weight": int(_pt(lf.get("weight"), 400)) if lf is not None else 400,
+            "italic": lf is not None and lf.get("italic") == "true",
+            "size": max(_pt(fe.get("size"), 10), _pt(ts.get("orgPoint"), 0) if ts is not None else 0) if fe is not None else 10,
+            "color": fe.get("textColor", "#000000") if fe is not None else "#000000",
+            "reverse": fe is not None and fe.get("effect") == "REVERSAL",
+            "underline": fe is not None and fe.get("underline", "0") != "0",
+            "shrink": ctl is None or ctl.get("shrink", "true") == "true",
+            "halign": al.get("horizontalAlignment", "LEFT") if al is not None else "LEFT",
+            "valign": al.get("verticalAlignment", "TOP") if al is not None else "TOP",
+            "vertical": ts is not None and ts.get("vertical") == "true",
+        })
+        self.ops.append(st)
+
+    def _parse(self, el):
+        tag = el.tag
+        if tag == _q("text:text"):
+            self._parse_text(el)
+        elif tag == _q("table:table"):
+            st = self._style(el)
+            gp = el.find("table:gridPosition", _NS)
+            xs = [_pt(v) for v in gp.get("x", "").split()]
+            ys = [_pt(v) for v in gp.get("y", "").split()]
+            cells = []
+            for c in el.findall("table:cells/table:cell", _NS):
+                ax, ay = int(c.get("addressX", 1)), int(c.get("addressY", 1))
+                sx, sy = int(c.get("spanX", 1)), int(c.get("spanY", 1))
+                try:
+                    cx0, cx1 = xs[ax - 1], xs[min(ax - 1 + sx, len(xs) - 1)]
+                    cy0, cy1 = ys[ay - 1], ys[min(ay - 1 + sy, len(ys) - 1)]
+                except IndexError:
+                    continue
+                cells.append((st["x"] + cx0, st["y"] + cy0, cx1 - cx0, cy1 - cy0, c.get("backColor", "#FFFFFF")))
+            st.update({"kind": "table", "cells": cells})
+            self.ops.append(st)
+            for c in el.findall("table:cells/table:cell", _NS):
+                for t in c.findall("text:text", _NS):
+                    self._parse_text(t)
+        elif tag == _q("pt:group") or tag.endswith("}group"):
+            for child in el:
+                self._parse(child)
+        else:
+            st = self._style(el)
+            if st is None:
+                return
+            local = tag.split("}")[-1]
+            st["kind"] = {"rect": "rect", "frame": "rect", "ellipse": "ellipse", "line": "line",
+                          "poly": "line", "image": "image", "barcode": "barcode"}.get(local, "rect")
+            if st["kind"] == "barcode":
+                d = el.find("pt:data", _NS)
+                st["text"] = d.text if d is not None and d.text else ""
+            self.ops.append(st)
+
+    # ---- drawing
+    def _font(self, family, px, weight, italic, underline):
+        key = (family, px, weight, italic, underline)
+        f = self._fonts.get(key)
+        if f is None:
+            f = tkfont.Font(family=family, size=-max(1, px), weight="bold" if weight >= 600 else "normal",
+                            slant="italic" if italic else "roman", underline=underline)
+            self._fonts[key] = f
+        return f
+
+    def draw(self, cv, ox, oy, s, rec, tag="lbl"):
+        """Draw at canvas (ox, oy), s = pixels per point."""
+        X = lambda v: ox + v * s
+        Y = lambda v: oy + v * s
+        cv.create_rectangle(X(0), Y(0), X(self.W), Y(self.H), fill="white", outline="#999", tags=tag)
+        for op in self.ops:
+            x0, y0, x1, y1 = X(op["x"]), Y(op["y"]), X(op["x"] + op["w"]), Y(op["y"] + op["h"])
+            k = op["kind"]
+            if k == "table":
+                pw = op["pen"][0] * s if op["pen"] else max(1, 0.5 * s)
+                for cx, cy, cw, ch, back in op["cells"]:
+                    fill = "" if back.upper() == "#FFFFFF" else back
+                    cv.create_rectangle(X(cx), Y(cy), X(cx + cw), Y(cy + ch), fill=fill,
+                                        outline="black", width=max(1, pw), tags=tag)
+            elif k == "text":
+                self._draw_text(cv, op, x0, y0, x1, y1, s, rec, tag)
+            elif k in ("rect", "ellipse"):
+                fill = op["brush"] or ""
+                if op["pen"] or fill:
+                    fn = cv.create_oval if k == "ellipse" else cv.create_rectangle
+                    fn(x0, y0, x1, y1, fill=fill, outline=op["pen"][1] if op["pen"] else "",
+                       width=max(1, (op["pen"][0] if op["pen"] else 0) * s), tags=tag)
+            elif k == "line":
+                cv.create_line(x0, y0, x1, y1, width=max(1, (op["pen"][0] if op["pen"] else 0.5) * s), tags=tag)
+            elif k == "image":
+                cv.create_rectangle(x0, y0, x1, y1, fill="#eee", outline="#aaa", tags=tag)
+                cv.create_text((x0 + x1) / 2, (y0 + y1) / 2, text="image", fill="#888", tags=tag)
+            elif k == "barcode":
+                val = rec.get(op["field"], op.get("text", "")) if op["field"] else op.get("text", "")
+                n = max(8, int((x1 - x0) / 3))
+                for i in range(n):
+                    if (hash((val, i)) >> 3) % 2:
+                        bx = x0 + (x1 - x0) * i / n
+                        cv.create_rectangle(bx, y0, bx + (x1 - x0) / n, y1 - 10, fill="black", width=0, tags=tag)
+                cv.create_text((x0 + x1) / 2, y1 - 5, text=val, font=("Segoe UI", 7), tags=tag)
+
+    def _draw_text(self, cv, op, x0, y0, x1, y1, s, rec, tag):
+        txt = str(rec.get(op["field"], "")) if op["field"] else op["text"]
+        txt = txt.replace("\r\n", "\n").replace("\r", "\n")
+        rev = op["reverse"] or bool(op["brush"])
+        if rev:
+            cv.create_rectangle(x0, y0, x1, y1, fill=op["brush"] or "black", width=0, tags=tag)
+        if op["pen"]:
+            cv.create_rectangle(x0, y0, x1, y1, outline=op["pen"][1], width=max(1, op["pen"][0] * s), tags=tag)
+        if not txt.strip():
+            return
+        ang = (360 - op["angle"]) % 360  # P-touch angles turn clockwise, Tk turns counter-clockwise
+        rot = ang in (90, 270) or op["vertical"]
+        bw, bh = (y1 - y0, x1 - x0) if rot else (x1 - x0, y1 - y0)
+        lines = txt.split("\n")
+        px = max(1, int(op["size"] * s))
+        fam = op["font"] if op["font"] in self.families() else (
+            op["font"].split()[0] if op["font"].split()[0] in self.families() else "Segoe UI")
+        while True:
+            f = self._font(fam, px, op["weight"], op["italic"], op["underline"])
+            tw = max(f.measure(l) for l in lines)
+            th = f.metrics("linespace") * len(lines)
+            if not op["shrink"] or px <= 4 or (tw <= bw * 1.02 and th <= bh * 1.15):
+                break
+            px = max(4, int(px * min(0.95, max(0.5, min(bw / max(tw, 1), bh / max(th, 1)) ** 0.5))))
+        ha, va = op["halign"], op["valign"]
+        # position in the unrotated box, then rotate around the box centre
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        anchor_x = {"LEFT": "w", "RIGHT": "e"}.get(ha, "")
+        anchor_y = {"TOP": "n", "BOTTOM": "s"}.get(va, "")
+        dx = {"w": -bw / 2, "e": bw / 2}.get(anchor_x, 0)
+        dy = {"n": -bh / 2, "s": bh / 2}.get(anchor_y, 0)
+        if rot:
+            a = ang if ang in (90, 270) else 270
+            dx, dy = (dy, -dx) if a == 90 else (-dy, dx)
+        else:
+            a = ang
+        anchor = (anchor_y + anchor_x) or "center"
+        cv.create_text(cx + dx, cy + dy, text=txt, font=f, fill="white" if rev else op["color"],
+                       anchor=anchor, angle=a, tags=tag,
+                       justify={"LEFT": "left", "RIGHT": "right"}.get(ha, "center"))
+
+    _fam_cache = None
+
+    @classmethod
+    def families(cls):
+        if cls._fam_cache is None:
+            cls._fam_cache = set(tkfont.families())
+        return cls._fam_cache
+
+
+# ------------------------------------------------------------- printing ----
+# Direct printing through the Windows printer driver (Brother PT/QL drivers are
+# normal Windows printers). Each label = one page, drawn with GDI from the same
+# parsed layout the Label view uses. No P-touch Editor needed to print.
+import ctypes
+from ctypes import wintypes
+
+_gdi = ctypes.WinDLL("gdi32", use_last_error=True)
+_spool = ctypes.WinDLL("winspool.drv", use_last_error=True)
+
+
+class _DOCINFOW(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_int), ("lpszDocName", wintypes.LPCWSTR), ("lpszOutput", wintypes.LPCWSTR),
+                ("lpszDatatype", wintypes.LPCWSTR), ("fwType", wintypes.DWORD)]
+
+
+class _LOGFONTW(ctypes.Structure):
+    _fields_ = [("lfHeight", wintypes.LONG), ("lfWidth", wintypes.LONG), ("lfEscapement", wintypes.LONG),
+                ("lfOrientation", wintypes.LONG), ("lfWeight", wintypes.LONG), ("lfItalic", wintypes.BYTE),
+                ("lfUnderline", wintypes.BYTE), ("lfStrikeOut", wintypes.BYTE), ("lfCharSet", wintypes.BYTE),
+                ("lfOutPrecision", wintypes.BYTE), ("lfClipPrecision", wintypes.BYTE), ("lfQuality", wintypes.BYTE),
+                ("lfPitchAndFamily", wintypes.BYTE), ("lfFaceName", wintypes.WCHAR * 32)]
+
+
+class _SIZE(ctypes.Structure):
+    _fields_ = [("cx", wintypes.LONG), ("cy", wintypes.LONG)]
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG), ("right", wintypes.LONG), ("bottom", wintypes.LONG)]
+
+
+class _PRINTER_INFO_4W(ctypes.Structure):
+    _fields_ = [("pPrinterName", wintypes.LPWSTR), ("pServerName", wintypes.LPWSTR), ("Attributes", wintypes.DWORD)]
+
+
+_gdi.CreateDCW.restype = wintypes.HDC
+_gdi.CreateDCW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p]
+_gdi.CreateFontIndirectW.restype = wintypes.HFONT
+_gdi.CreateFontIndirectW.argtypes = [ctypes.POINTER(_LOGFONTW)]
+_gdi.SelectObject.restype = wintypes.HGDIOBJ
+_gdi.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+_gdi.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+_gdi.GetTextExtentPoint32W.argtypes = [wintypes.HDC, wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(_SIZE)]
+_gdi.TextOutW.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.LPCWSTR, ctypes.c_int]
+_gdi.CreatePen.restype = wintypes.HPEN
+_gdi.CreateSolidBrush.restype = wintypes.HBRUSH
+_gdi.GetStockObject.restype = wintypes.HGDIOBJ
+_gdi.Rectangle.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+_gdi.MoveToEx.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+_gdi.LineTo.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+_gdi.StartDocW.argtypes = [wintypes.HDC, ctypes.POINTER(_DOCINFOW)]
+_gdi.DeleteDC.argtypes = [wintypes.HDC]
+_gdi.GetDeviceCaps.argtypes = [wintypes.HDC, ctypes.c_int]
+_gdi.SetTextColor.argtypes = [wintypes.HDC, wintypes.COLORREF]
+_gdi.SetBkMode.argtypes = [wintypes.HDC, ctypes.c_int]
+_gdi.SetGraphicsMode.argtypes = [wintypes.HDC, ctypes.c_int]
+_gdi.StartPage.argtypes = _gdi.EndPage.argtypes = _gdi.EndDoc.argtypes = _gdi.AbortDoc.argtypes = [wintypes.HDC]
+_spool.OpenPrinterW.argtypes = [wintypes.LPWSTR, ctypes.POINTER(wintypes.HANDLE), ctypes.c_void_p]
+_spool.ClosePrinter.argtypes = [wintypes.HANDLE]
+_spool.DocumentPropertiesW.restype = wintypes.LONG
+_spool.DocumentPropertiesW.argtypes = [wintypes.HWND, wintypes.HANDLE, wintypes.LPWSTR, ctypes.c_void_p,
+                                       ctypes.c_void_p, wintypes.DWORD]
+_user32 = ctypes.WinDLL("user32")
+_user32.FillRect.argtypes = [wintypes.HDC, ctypes.POINTER(_RECT), wintypes.HBRUSH]
+
+
+def list_printers():
+    """Installed Windows printers; label printers (Brother PT/QL/TD) first."""
+    flags = 2 | 4  # PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS
+    need, count = wintypes.DWORD(0), wintypes.DWORD(0)
+    _spool.EnumPrintersW(flags, None, 4, None, 0, ctypes.byref(need), ctypes.byref(count))
+    if not need.value:
+        return []
+    buf = ctypes.create_string_buffer(need.value)
+    if not _spool.EnumPrintersW(flags, None, 4, buf, need, ctypes.byref(need), ctypes.byref(count)):
+        return []
+    arr = ctypes.cast(buf, ctypes.POINTER(_PRINTER_INFO_4W))
+    names = [arr[i].pPrinterName for i in range(count.value)]
+    is_label = lambda n: bool(re.search(r"brother|\bPT-|\bQL-|\bTD-|p-touch", n, re.I))
+    return sorted(names, key=lambda n: (not is_label(n), n.lower()))
+
+
+def _colorref(hexcol):
+    try:
+        h = hexcol.lstrip("#")
+        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+        return r | (g << 8) | (b << 16)
+    except (ValueError, AttributeError, IndexError):
+        return 0
+
+
+# Cut settings live in each Brother driver's private DEVMODE block, at model-specific
+# places. A "cut profile" records where: for every option a list of
+# [offset, bitmask, value_when_off, value_when_on] (offsets from the start of the
+# private block) plus the offset of the "auto cut every N labels" count.
+# The PT-P910BT profile is built in; other models are learned once with
+# "Teach cut settings…" and saved in printer_profiles\ next to the program.
+PROFILE_DIR = os.path.join(HERE, "printer_profiles")
+CUT_OPTIONS = ("auto", "half", "chain", "trim")
+_BUILTIN_PROFILES = [{
+    "driver": "Brother PT-P910BT", "extra": 340,
+    "options": {"auto": [[22, 1, 0, 1], [280, 255, 0, 1]],
+                "half": [[23, 2, 0, 2], [258, 255, 0, 1]],
+                "chain": [[23, 4, 0, 4], [268, 255, 0, 1]],
+                "trim": [[298, 255, 0, 1]]},
+    "every": 281, "source": "built in (measured on the PT-P910BT driver)"}]
+
+
+class _PRINTER_INFO_2W_HEAD(ctypes.Structure):  # first fields of PRINTER_INFO_2W
+    _fields_ = [("pServerName", wintypes.LPWSTR), ("pPrinterName", wintypes.LPWSTR),
+                ("pShareName", wintypes.LPWSTR), ("pPortName", wintypes.LPWSTR), ("pDriverName", wintypes.LPWSTR)]
+
+
+_spool.GetPrinterW.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                               ctypes.POINTER(wintypes.DWORD)]
+_spool.DeviceCapabilitiesW.restype = ctypes.c_int
+_spool.DeviceCapabilitiesW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.WORD, ctypes.c_void_p,
+                                       ctypes.c_void_p]
+
+
+def printer_info(printer):
+    """(driver name, port) of an installed printer."""
+    h = wintypes.HANDLE()
+    if not _spool.OpenPrinterW(printer, ctypes.byref(h), None):
+        return "", ""
+    try:
+        need = wintypes.DWORD(0)
+        _spool.GetPrinterW(h, 2, None, 0, ctypes.byref(need))
+        buf = ctypes.create_string_buffer(need.value or 1)
+        if not _spool.GetPrinterW(h, 2, buf, need, ctypes.byref(need)):
+            return "", ""
+        head = ctypes.cast(buf, ctypes.POINTER(_PRINTER_INFO_2W_HEAD)).contents
+        return head.pDriverName or "", head.pPortName or ""
+    finally:
+        _spool.ClosePrinter(h)
+
+
+def paper_forms(printer):
+    """The driver's paper sizes: [(form id, width_mm, length_mm, name)]."""
+    _, port = printer_info(printer)
+    n = _spool.DeviceCapabilitiesW(printer, port, 2, None, None)  # DC_PAPERS
+    if n <= 0:
+        return []
+    ids = (wintypes.WORD * n)()
+    sizes = (wintypes.POINT * n)()
+    names = ctypes.create_unicode_buffer(64 * n)
+    _spool.DeviceCapabilitiesW(printer, port, 2, ids, None)
+    _spool.DeviceCapabilitiesW(printer, port, 3, sizes, None)  # DC_PAPERSIZE (0.1 mm)
+    _spool.DeviceCapabilitiesW(printer, port, 16, names, None)  # DC_PAPERNAMES (64 chars each)
+    raw = ctypes.wstring_at(ctypes.addressof(names), 64 * n)
+    return [(ids[i], sizes[i].x / 10, sizes[i].y / 10, raw[i * 64:(i + 1) * 64].split("\0")[0]) for i in range(n)]
+
+
+def pick_paper_form(printer, tape_pt, preferred=0):
+    """Form id for this tape width on this printer (each model numbers its tapes itself).
+    Returns (form_id, None) or (0, reason) when the printer has no tape that wide."""
+    tape_mm = tape_pt / 72 * 25.4
+    try:
+        forms = paper_forms(printer)
+    except OSError:
+        forms = []
+    if not forms or min(f[1] for f in forms) > 40:
+        return 0, None  # not a tape printer (page printer / PDF): print on its own page size
+    single = [f for f in forms if " x " not in f[3].lower() and "user" not in f[3].lower()]
+    near = [f for f in (single or forms) if abs(f[1] - tape_mm) <= 1.6]
+    if not near:
+        widths = sorted({round(f[1]) for f in single or forms})
+        return 0, (f"'{printer}' has no {tape_mm:.0f} mm tape size (it takes "
+                   f"{', '.join(str(w) for w in widths)} mm).")
+    for f in near:
+        if f[0] == preferred:
+            return preferred, None
+    return min(near, key=lambda f: abs(f[1] - tape_mm))[0], None
+
+
+def _bytes_view(buf):
+    """Byte-indexable view of a bytes / bytearray / ctypes buffer."""
+    if isinstance(buf, (bytes, bytearray)):
+        return buf
+    return (ctypes.c_ubyte * ctypes.sizeof(buf)).from_buffer(buf)
+
+
+def _dm_layout(buf):
+    b = _bytes_view(buf)
+    return int.from_bytes(bytes(b[68:70]), "little"), int.from_bytes(bytes(b[70:72]), "little")
+
+
+def _profile_file(driver, extra):
+    return os.path.join(PROFILE_DIR, re.sub(r'[\\/:*?"<>|]+', "_", f"{driver} ({extra}).json"))
+
+
+def load_cut_profile(printer, buf=None):
+    """The cut profile for this printer's driver, or None if it hasn't been taught yet."""
+    driver, _ = printer_info(printer)
+    if buf is None:
+        try:
+            buf = driver_devmode(printer)
+        except Exception:  # noqa: BLE001
+            return None
+    _, extra = _dm_layout(buf)
+    try:
+        with open(_profile_file(driver, extra), encoding="utf-8") as f:
+            prof = json.load(f)
+        if prof.get("extra") == extra:
+            return prof
+    except (OSError, ValueError):
+        pass
+    for prof in _BUILTIN_PROFILES:
+        if prof["driver"].lower() == driver.lower() and prof["extra"] == extra:
+            return prof
+    return None
+
+
+def save_cut_profile(prof):
+    os.makedirs(PROFILE_DIR, exist_ok=True)
+    path = _profile_file(prof["driver"], prof["extra"])
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(prof, f, indent=1)
+    return path
+
+
+def read_cut_options(buf, prof):
+    b = _bytes_view(buf)
+    p, _ = _dm_layout(buf)
+    out = {}
+    for k in CUT_OPTIONS:
+        spec = prof["options"].get(k)
+        out[k] = bool(spec) and all((b[p + off] & mask) == (on & mask) for off, mask, _, on in spec)
+    out["every"] = max(1, b[p + prof["every"]]) if prof.get("every") is not None else 1
+    return out
+
+
+def apply_cut_options(buf, cut, prof):
+    """Write the chosen cut options into a DEVMODE buffer using the printer's profile."""
+    b = _bytes_view(buf)
+    p, extra = _dm_layout(buf)
+    for k in CUT_OPTIONS:
+        for off, mask, offv, on in prof["options"].get(k, []):
+            if off < extra:
+                val = on if cut.get(k) else offv
+                b[p + off] = (b[p + off] & ~mask & 0xFF) | (val & mask)
+    if prof.get("every") is not None and prof["every"] < extra:
+        b[p + prof["every"]] = max(1, min(99, int(cut.get("every", 1))))
+
+
+def learn_cut_profile(printer, baseline, captures, every_capture=None, every_value=3):
+    """Build a profile from DEVMODEs captured in the driver's own dialog:
+    baseline = every cut option off; captures[option] = only that option on."""
+    driver, _ = printer_info(printer)
+    p, extra = _dm_layout(baseline)
+    base = bytes(_bytes_view(baseline))
+    prof = {"driver": driver, "extra": extra, "options": {}, "every": None,
+            "source": "taught with Teach cut settings…"}
+    for k, cap in captures.items():
+        if cap is None:
+            continue
+        c = bytes(_bytes_view(cap))
+        spec = []
+        for i in range(extra):
+            a, b2 = base[p + i], c[p + i]
+            if a != b2:
+                mask = a ^ b2
+                spec.append([i, mask, a & mask, b2 & mask])
+        if spec:
+            prof["options"][k] = spec
+    if every_capture is not None and captures.get("auto") is not None:
+        a1, e3 = bytes(_bytes_view(captures["auto"])), bytes(_bytes_view(every_capture))
+        hits = [i for i in range(extra) if e3[p + i] == every_value and a1[p + i] != e3[p + i]]
+        if hits:
+            prof["every"] = hits[0]
+    return prof
+
+
+def driver_devmode(printer, base=None):
+    """The printer's DEVMODE: a saved one (from Printer preferences…) or the driver default."""
+    h = wintypes.HANDLE()
+    if not _spool.OpenPrinterW(printer, ctypes.byref(h), None):
+        raise RuntimeError(f"Can't open printer '{printer}'.")
+    try:
+        size = _spool.DocumentPropertiesW(None, h, printer, None, None, 0)
+        buf = ctypes.create_string_buffer(size)
+        if base and len(base) == size:
+            ctypes.memmove(buf, base, size)
+            _spool.DocumentPropertiesW(None, h, printer, buf, buf, 2 | 8)
+        else:
+            _spool.DocumentPropertiesW(None, h, printer, buf, None, 2)
+        return buf
+    finally:
+        _spool.ClosePrinter(h)
+
+
+def driver_preferences_dialog(printer, base=None, parent_hwnd=None):
+    """Show the driver's own Printing Preferences; returns the chosen DEVMODE bytes or None."""
+    cur = driver_devmode(printer, base)
+    h = wintypes.HANDLE()
+    if not _spool.OpenPrinterW(printer, ctypes.byref(h), None):
+        return None
+    try:
+        out = ctypes.create_string_buffer(len(cur.raw))
+        r = _spool.DocumentPropertiesW(parent_hwnd, h, printer, out, cur, 2 | 4 | 8)  # OUT | PROMPT | IN
+        return out.raw if r == 1 else None
+    finally:
+        _spool.ClosePrinter(h)
+
+
+def _devmode(printer, paper_format, tape_pt, length_pt, landscape, cut=None, base=None):
+    """Driver settings for this label: the printer's tape form for this width, the label
+    length, orientation and (if the model has a cut profile) the cut options."""
+    form, problem = pick_paper_form(printer, tape_pt, paper_format)
+    if problem:
+        raise RuntimeError(problem)
+    h = wintypes.HANDLE()
+    if not _spool.OpenPrinterW(printer, ctypes.byref(h), None):
+        raise RuntimeError(f"Can't open printer '{printer}'.")
+    try:
+        size = _spool.DocumentPropertiesW(None, h, printer, None, None, 0)
+        if size <= 0:
+            raise RuntimeError(f"Can't read settings for printer '{printer}'.")
+        buf = ctypes.create_string_buffer(size)
+        if base and len(base) == size:
+            ctypes.memmove(buf, base, size)  # start from the user's saved Printer preferences
+        elif _spool.DocumentPropertiesW(None, h, printer, buf, None, 2) < 0:  # DM_OUT_BUFFER
+            raise RuntimeError(f"Can't read settings for printer '{printer}'.")
+        if cut:
+            prof = load_cut_profile(printer, buf)
+            if prof:
+                apply_cut_options(buf, cut, prof)
+        fields = ctypes.c_uint32.from_buffer(buf, 72)
+        orient, papersize = ctypes.c_short.from_buffer(buf, 76), ctypes.c_short.from_buffer(buf, 78)
+        plen, pwid = ctypes.c_short.from_buffer(buf, 80), ctypes.c_short.from_buffer(buf, 82)
+        mm10 = lambda pt: int(round(pt / 72 * 254))  # tenths of a millimetre
+        orient.value = 2 if landscape else 1
+        if form:
+            papersize.value = form
+        pwid.value, plen.value = mm10(tape_pt), mm10(length_pt)
+        fields.value |= 0x1 | 0x4 | 0x8 | (0x2 if form else 0)  # ORIENTATION PAPERLENGTH PAPERWIDTH PAPERSIZE
+        _spool.DocumentPropertiesW(None, h, printer, buf, buf, 2 | 8)  # let the driver validate it
+        return buf
+    finally:
+        _spool.ClosePrinter(h)
+
+
+class GdiLabelPrinter:
+    """Prints LabelRenderer layouts, one page per record."""
+
+    def __init__(self, renderer):
+        self.r = renderer
+
+    def print_records(self, printer, records, doc_name="Cable Wrap Tool labels", output_file=None, progress=None,
+                      cut=None, base=None):
+        r = self.r
+        dm = _devmode(printer, r.paper_format, r.tape_pt, r.length_pt, r.landscape, cut=cut, base=base)
+        hdc = _gdi.CreateDCW("WINSPOOL", printer, None, dm)
+        if not hdc:
+            raise RuntimeError(f"Can't start printing on '{printer}'.")
+        try:
+            _gdi.SetGraphicsMode(hdc, 2)  # GM_ADVANCED: rotated text
+            _gdi.SetBkMode(hdc, 1)  # TRANSPARENT
+            dpix, dpiy = _gdi.GetDeviceCaps(hdc, 88), _gdi.GetDeviceCaps(hdc, 90)
+            offx, offy = _gdi.GetDeviceCaps(hdc, 112), _gdi.GetDeviceCaps(hdc, 113)
+            self.sx, self.sy = dpix / 72.0, dpiy / 72.0
+            self.ox, self.oy = -offx, -offy
+            di = _DOCINFOW(ctypes.sizeof(_DOCINFOW), doc_name, output_file, None, 0)
+            if _gdi.StartDocW(hdc, ctypes.byref(di)) <= 0:
+                raise RuntimeError("The print job was cancelled or could not start.")
+            try:
+                for i, rec in enumerate(records):
+                    if _gdi.StartPage(hdc) <= 0:
+                        raise RuntimeError("Printing stopped.")
+                    self._draw(hdc, rec)
+                    _gdi.EndPage(hdc)
+                    if progress:
+                        progress(i + 1, len(records))
+            except Exception:
+                _gdi.AbortDoc(hdc)
+                raise
+            _gdi.EndDoc(hdc)
+        finally:
+            _gdi.DeleteDC(hdc)
+        return len(records)
+
+    # ---- drawing helpers (points -> device pixels)
+    def X(self, v):
+        return int(round(v * self.sx + self.ox))
+
+    def Y(self, v):
+        return int(round(v * self.sy + self.oy))
+
+    def _rect(self, hdc, x0, y0, x1, y1, pen=None, fill=None):
+        if fill:
+            br = _gdi.CreateSolidBrush(_colorref(fill))
+            _user32.FillRect(hdc, ctypes.byref(_RECT(x0, y0, x1, y1)), br)
+            _gdi.DeleteObject(br)
+        if pen:
+            p = _gdi.CreatePen(0, max(1, int(round(pen[0] * self.sx))), _colorref(pen[1]))
+            old_p = _gdi.SelectObject(hdc, p)
+            old_b = _gdi.SelectObject(hdc, _gdi.GetStockObject(5))  # NULL_BRUSH
+            _gdi.Rectangle(hdc, x0, y0, x1 + 1, y1 + 1)
+            _gdi.SelectObject(hdc, old_b)
+            _gdi.SelectObject(hdc, old_p)
+            _gdi.DeleteObject(p)
+
+    def _draw(self, hdc, rec):
+        for op in self.r.ops:
+            x0, y0 = self.X(op["x"]), self.Y(op["y"])
+            x1, y1 = self.X(op["x"] + op["w"]), self.Y(op["y"] + op["h"])
+            k = op["kind"]
+            if k == "table":
+                pen = op["pen"] or (0.5, "#000000")
+                for cx, cy, cw, ch, back in op["cells"]:
+                    self._rect(hdc, self.X(cx), self.Y(cy), self.X(cx + cw), self.Y(cy + ch), pen=pen,
+                               fill=None if back.upper() == "#FFFFFF" else back)
+            elif k == "text":
+                self._text(hdc, op, x0, y0, x1, y1, rec)
+            elif k in ("rect", "ellipse"):
+                self._rect(hdc, x0, y0, x1, y1, pen=op["pen"], fill=op["brush"])
+            elif k == "line":
+                pen = op["pen"] or (0.5, "#000000")
+                p = _gdi.CreatePen(0, max(1, int(round(pen[0] * self.sx))), _colorref(pen[1]))
+                old = _gdi.SelectObject(hdc, p)
+                _gdi.MoveToEx(hdc, x0, y0, None)
+                _gdi.LineTo(hdc, x1, y1)
+                _gdi.SelectObject(hdc, old)
+                _gdi.DeleteObject(p)
+
+    def _font(self, op, px, esc):
+        lf = _LOGFONTW()
+        lf.lfHeight = -max(1, int(px))
+        lf.lfEscapement = lf.lfOrientation = esc
+        lf.lfWeight = 700 if op["weight"] >= 600 else 400
+        lf.lfItalic = 1 if op["italic"] else 0
+        lf.lfUnderline = 1 if op["underline"] else 0
+        lf.lfCharSet = 1  # DEFAULT_CHARSET
+        lf.lfQuality = 5  # CLEARTYPE / proof
+        lf.lfFaceName = op["font"][:31]
+        return _gdi.CreateFontIndirectW(ctypes.byref(lf))
+
+    def _measure(self, hdc, font, lines):
+        old = _gdi.SelectObject(hdc, font)
+        sizes = []
+        for l in lines:
+            sz = _SIZE()
+            _gdi.GetTextExtentPoint32W(hdc, l or " ", len(l or " "), ctypes.byref(sz))
+            sizes.append((sz.cx, sz.cy))
+        _gdi.SelectObject(hdc, old)
+        return sizes
+
+    def _text(self, hdc, op, x0, y0, x1, y1, rec):
+        import math
+        txt = str(rec.get(op["field"], "")) if op["field"] else op["text"]
+        txt = txt.replace("\r\n", "\n").replace("\r", "\n")
+        rev = op["reverse"] or bool(op["brush"])
+        if rev:
+            self._rect(hdc, x0, y0, x1, y1, fill=op["brush"] or "#000000")
+        if op["pen"]:
+            self._rect(hdc, x0, y0, x1, y1, pen=op["pen"])
+        if not txt.strip():
+            return
+        ang = op["angle"] % 360  # P-touch: clockwise
+        rot = ang in (90, 270) or op["vertical"]
+        bw, bh = (y1 - y0, x1 - x0) if rot else (x1 - x0, y1 - y0)
+        lines = txt.split("\n")
+        ccw = (360 - (ang if ang else (90 if op["vertical"] else 0))) % 360  # GDI: counter-clockwise
+        px = max(1, op["size"] * self.sy)
+        while True:
+            font = self._font(op, px, ccw * 10)
+            sizes = self._measure(hdc, font, lines)
+            tw, th = max(s[0] for s in sizes), sum(s[1] for s in sizes)
+            if not op["shrink"] or px <= 4 or (tw <= bw * 1.02 and th <= bh * 1.15):
+                break
+            _gdi.DeleteObject(font)
+            px = max(4, px * min(0.95, max(0.5, min(bw / max(tw, 1), bh / max(th, 1)) ** 0.5)))
+        # unit vectors along the text (u) and down the lines (v), device coords (y down)
+        t = math.radians(ccw)
+        u = (math.cos(t), -math.sin(t))
+        v = (math.sin(t), math.cos(t))
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        ha, va = op["halign"], op["valign"]
+        block_top = {"TOP": -bh / 2, "BOTTOM": bh / 2 - th}.get(va, -th / 2)
+        old = _gdi.SelectObject(hdc, font)
+        _gdi.SetTextColor(hdc, 0xFFFFFF if rev else _colorref(op["color"]))
+        yy = block_top
+        for line, (lw, lh) in zip(lines, sizes):
+            xx = {"LEFT": -bw / 2, "RIGHT": bw / 2 - lw}.get(ha, -lw / 2)
+            px0 = cx + xx * u[0] + yy * v[0]
+            py0 = cy + xx * u[1] + yy * v[1]
+            _gdi.TextOutW(hdc, int(round(px0)), int(round(py0)), line, len(line))
+            yy += lh
+        _gdi.SelectObject(hdc, old)
+        _gdi.DeleteObject(font)
+
+
+_DATA_LIKE = re.compile(r"[A-Za-z]+\d*(\.[A-Za-z]*\d+)+|\s*[\d.]+\s*")
+_SUBTITLE = re.compile(r".*:\s*$|Rack [A-Z0-9]+|Side [AB]|System Side.*", re.I)
+
+
+def split_sections(rows, fields):
+    """Spreadsheets often hold several jobs separated by a title row (only the
+    first column filled, e.g. 'Lab A - Cluster 1'). Returns
+    [{'name', 'rows'}]; title rows are dropped so they never print.
+    Generic titles ('System Side Print:', 'Rack A') get the parent's name."""
+    if len(fields) < 2:
+        return [{"name": "All rows", "rows": rows}] if rows else []
+    first, rest = fields[0], fields[1:]
+    secs, parent = [], None
+    cur = None
+    for r in rows:
+        v = str(r.get(first, "")).strip()
+        is_title = v and not any(str(r.get(f, "")).strip() for f in rest) and not _DATA_LIKE.fullmatch(v)
+        if is_title:
+            if _SUBTITLE.fullmatch(v) and parent:
+                name = f"{parent} - {v.rstrip(': ')}"
+            else:
+                parent = name = v
+            cur = {"name": name, "rows": []}
+            secs.append(cur)
+        else:
+            if cur is None:
+                cur = {"name": "(untitled)", "rows": []}
+                secs.append(cur)
+            cur["rows"].append(r)
+    secs = [s for s in secs if s["rows"]]
+    seen = {}
+    for s in secs:  # make names unique
+        n = seen.get(s["name"], 0) + 1
+        seen[s["name"]] = n
+        if n > 1:
+            s["name"] = f"{s['name']} ({n})"
+    return secs
+
+
+# ---------------------------------------------------------------- themes ----
+SETTINGS_FILE = os.path.join(HERE, "settings.json")
+PALETTES = {
+    "light": {"bg": "#f0f0f0", "fg": "#000000", "field": "#ffffff", "hint": "#666666", "ok": "#008844",
+              "err": "#cc0000", "canvas": "#d9d9d9", "caption": "#444444", "select": "#0078d7",
+              "selectfg": "#ffffff"},
+    "dark": {"bg": "#202124", "panel": "#2b2c2f", "fg": "#e8eaed", "field": "#1b1b1d", "hint": "#9aa0a6",
+             "ok": "#5bd17a", "err": "#ff7b72", "canvas": "#36373a", "caption": "#c4c7c5",
+             "select": "#2f5d8a", "selectfg": "#ffffff", "border": "#4a4c50", "button": "#3a3b3e",
+             "active": "#4b4d51", "heading": "#303134", "disabled": "#6f7378"},
+}
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(**kw):
+    data = load_settings()
+    data.update(kw)
+    try:
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    except OSError:
+        pass  # read-only folder: the preference just isn't remembered
+
+
+def set_dark_titlebar(win, dark, repaint=True):
+    """Windows 10/11: dark or light title bar for a window."""
+    try:
+        import ctypes
+        hwnd = int(win.wm_frame(), 16)
+        val = ctypes.c_int(1 if dark else 0)
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (new, old builds)
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)) == 0:
+                break
+        if repaint:
+            win.withdraw(); win.deiconify()  # repaint the frame
+    except Exception:  # noqa: BLE001 - cosmetic only
+        pass
+
+
+def find_ptouch_editors():
+    """Installed P-touch Editor programs: [(label, path)], newest first."""
+    import glob
+    found = {}
+    for root in (os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+                 os.environ.get("ProgramFiles", r"C:\Program Files")):
+        base = os.path.join(root, "Brother")
+        for pat in ("P-touch Editor*/**/PtouchEditor*.exe", "P-touch Editor*/**/ptedit*.exe",
+                    "Ptedit*/**/ptedit*.exe"):
+            for exe in glob.glob(os.path.join(base, pat), recursive=True):
+                if "update" in os.path.basename(exe).lower():
+                    continue
+                m = re.search(r"(\d+(?:\.\d+)?)", os.path.basename(os.path.dirname(exe)) + " " + os.path.basename(exe))
+                ver = m.group(1) if m else "?"
+                found[os.path.normcase(exe)] = (f"P-touch Editor {ver}", exe)
+    return sorted(found.values(), key=lambda t: t[0], reverse=True)
+
+
+# ------------------------------------------------------------------- GUI ----
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Cable Wrap & Label Batch Tool")
+        self.minsize(720, 520)
+        self._restore_window()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.dark = tk.BooleanVar(value=bool(load_settings().get("dark", False)))
+        self.pal = PALETTES["light"]
+        self.tpl = None
+        self.cols = []
+        self.last_lbx = None
+        self._editor = None
+        self._build()
+        self._install_wheel()
+        self.apply_theme(save=False)
+        self.refresh_templates()
+        self.refresh_presets()
+        if self.tpl:
+            self.auto_preset(startup=True)
+        self._refresh_rack_list()
+        self._undo.clear()
+        self._undo_buttons()
+
+    # ---------------------------------------------------------- layout
+    def _build(self):
+        pad = dict(padx=6, pady=3)
+        top = ttk.Frame(self, padding=8)
+        top.pack(fill="x")
+
+        r0 = ttk.Frame(top)
+        r0.pack(fill="x", pady=(0, 6))
+        ttk.Label(r0, text="Template:").pack(side="left")
+        self.tpl_var = tk.StringVar()
+        self.tpl_cb = ttk.Combobox(r0, textvariable=self.tpl_var, width=34, state="readonly")
+        self.tpl_cb.pack(side="left", padx=4)
+        self.tpl_cb.bind("<<ComboboxSelected>>", lambda e: self._template_picked())
+        ttk.Button(r0, text="Add template…", command=self.add_template).pack(side="left", padx=2)
+        ttk.Button(r0, text="Open folder", command=lambda: os.startfile(TEMPLATE_DIR)).pack(side="left", padx=2)
+        ttk.Checkbutton(r0, text="🌙 Dark mode", variable=self.dark,
+                        command=self.apply_theme).pack(side="right", padx=4)
+        self.tpl_info = ttk.Label(r0, text="", style="Hint.TLabel")
+        self.tpl_info.pack(side="left", padx=10)
+
+        r1 = ttk.Frame(top)
+        r1.pack(fill="x", pady=(0, 6))
+        ttk.Label(r1, text="Preset:").pack(side="left")
+        self.preset_var = tk.StringVar()
+        self.preset_cb = ttk.Combobox(r1, textvariable=self.preset_var, width=34, state="readonly")
+        self.preset_cb.pack(side="left", padx=4)
+        self.preset_cb.bind("<<ComboboxSelected>>", lambda e: self.load_preset())
+        ttk.Button(r1, text="Save preset…", command=self.save_preset).pack(side="left", padx=2)
+        ttk.Button(r1, text="Delete preset", command=self.delete_preset).pack(side="left", padx=2)
+
+        g = ttk.LabelFrame(top, text="Batch settings", padding=6)
+        g.pack(fill="x")
+        self.v = {
+            "racks": tk.StringVar(value="01-04"),
+            "rack_prefix": tk.StringVar(value="R"),
+            "copies": tk.StringVar(value="2"),
+            "order": tk.StringVar(value="rack"),
+            "base_name": tk.StringVar(value="Labels"),
+            "out_dir": tk.StringVar(value=LABELS_DIR),
+        }
+        for k in ("racks", "rack_prefix"):
+            self.v[k].trace_add("write", lambda *a: self._refresh_rack_list())
+        for var in self.v.values():
+            var.trace_add("write", lambda *a: self.update_preview())
+
+        ttk.Label(g, text="Racks:").grid(row=0, column=0, sticky="e", **pad)
+        ttk.Entry(g, textvariable=self.v["racks"], width=16).grid(row=0, column=1, sticky="w", **pad)
+        rf = ttk.Frame(g)
+        rf.grid(row=0, column=2, columnspan=2, sticky="w")
+        ttk.Label(rf, text="Print:").pack(side="left")
+        self.rack_pick = tk.StringVar(value="All racks")
+        self.rack_cb = ttk.Combobox(rf, textvariable=self.rack_pick, width=10, state="readonly", values=["All racks"])
+        self.rack_cb.pack(side="left", padx=4)
+        self.rack_cb.bind("<<ComboboxSelected>>", lambda e: self._rack_changed())
+        ttk.Label(rf, text="e.g. 01-04, 12-09, 1,3,7",
+                  style="Hint.TLabel").pack(side="left", padx=6)
+        ttk.Label(g, text="Rack prefix:").grid(row=0, column=4, sticky="e", **pad)
+        ttk.Entry(g, textvariable=self.v["rack_prefix"], width=6).grid(row=0, column=5, sticky="w", **pad)
+
+        ttk.Label(g, text="Copies per label:").grid(row=1, column=0, sticky="e", **pad)
+        ttk.Spinbox(g, from_=1, to=50, textvariable=self.v["copies"], width=5).grid(row=1, column=1, sticky="w", **pad)
+        ttk.Label(g, text="2 = one per cable end", style="Hint.TLabel").grid(row=1, column=2, sticky="w")
+        ttk.Label(g, text="Order:").grid(row=1, column=3, sticky="e", **pad)
+        of = ttk.Frame(g)
+        of.grid(row=1, column=4, columnspan=2, sticky="w")
+        ttk.Radiobutton(of, text="By rack", value="rack", variable=self.v["order"]).pack(side="left")
+        ttk.Radiobutton(of, text="By row", value="row", variable=self.v["order"]).pack(side="left", padx=6)
+
+        ttk.Label(g, text="File name:").grid(row=2, column=0, sticky="e", **pad)
+        ttk.Entry(g, textvariable=self.v["base_name"], width=34).grid(row=2, column=1, columnspan=2, sticky="w", **pad)
+        ttk.Label(g, text="Save to:").grid(row=3, column=0, sticky="e", **pad)
+        ttk.Entry(g, textvariable=self.v["out_dir"]).grid(row=3, column=1, columnspan=5, sticky="ew", **pad)
+        ttk.Button(g, text="Browse…", command=self.pick_outdir).grid(row=3, column=6, sticky="w", **pad)
+        g.columnconfigure(3, weight=1)
+
+        body = ttk.PanedWindow(self, orient="horizontal")
+        self.body = body
+        body.pack(fill="both", expand=True, padx=8, pady=4)
+
+        left = ttk.LabelFrame(body, text="Labels — one row per label (double-click a cell to edit)", padding=6)
+        body.add(left, weight=3)
+        sf = ttk.Frame(left)
+        sf.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        ttk.Label(sf, text="🔍 Search:").pack(side="left")
+        self.filter_var = tk.StringVar()
+        self.filter_ent = ttk.Entry(sf, textvariable=self.filter_var)
+        self.filter_ent.pack(side="left", fill="x", expand=True, padx=4)
+        self.filter_var.trace_add("write", lambda *a: self._schedule_filter())
+        self.filter_ent.bind("<Escape>", lambda e: self.filter_var.set(""))
+        ttk.Button(sf, text="✕", width=3, command=lambda: self.filter_var.set("")).pack(side="left")
+        self.filter_info = ttk.Label(sf, text="", style="Hint.TLabel")
+        self.filter_info.pack(side="left", padx=6)
+        self._order = None        # full row order while a filter hides rows
+        self._filter_job = None
+        self._sort = None
+        self.bind_all("<Control-f>", lambda e: (self.filter_ent.focus_set(), self.filter_ent.select_range(0, "end")))
+
+        self.tree = ttk.Treeview(left, show="headings", selectmode="extended", style="Data.Treeview")
+        ysb = ttk.Scrollbar(left, orient="vertical", command=self.tree.yview)
+        xsb = ttk.Scrollbar(left, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
+        self.tree.grid(row=1, column=0, sticky="nsew")
+        ysb.grid(row=1, column=1, sticky="ns")
+        xsb.grid(row=2, column=0, sticky="ew")
+        self.tree.bind("<Double-1>", self.edit_cell)
+        self.tree.bind("<Delete>", lambda e: self.del_rows())
+        self.tree.bind("<Control-v>", lambda e: self.paste_rows())
+        self.tree.bind("<Control-d>", lambda e: self.dup_rows())
+        left.rowconfigure(1, weight=1)
+        left.columnconfigure(0, weight=1)
+
+        bf = FlowFrame(left, height=34)
+        bf.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        self.undo_btn = bf.add(ttk.Button(bf, text="↶ Undo", command=self.undo, state="disabled"))
+        self.redo_btn = bf.add(ttk.Button(bf, text="↷ Redo", command=self.redo, state="disabled"), gap=14)
+        for txt, cmd in (("Add", self.add_row), ("Iterate…", self.iterate_dialog), ("Duplicate", self.dup_rows),
+                         ("Delete", self.del_rows), ("Up", lambda: self.move(-1)), ("Down", lambda: self.move(1)),
+                         ("Fill column…", self.fill_dialog), ("Paste from Excel", self.paste_rows),
+                         ("Import file…", self.import_file), ("Clear", self.clear_rows)):
+            bf.add(ttk.Button(bf, text=txt, command=cmd))
+        self._undo, self._redo = [], []
+        self.bind_all("<Control-z>", lambda e: self._key_undo(self.undo))
+        self.bind_all("<Control-y>", lambda e: self._key_undo(self.redo))
+        self.bind_all("<Control-Z>", lambda e: self._key_undo(self.redo))  # Ctrl+Shift+Z
+        self.tree.bind("<Control-i>", lambda e: self.iterate_dialog())
+
+        right = ttk.LabelFrame(body, text="Preview", padding=6)
+        body.add(right, weight=2)
+        self.count_lbl = ttk.Label(right, text="", font=("Segoe UI", 10, "bold"))
+        self.count_lbl.pack(anchor="w")
+        nb = ttk.Notebook(right)
+        nb.pack(fill="both", expand=True)
+        self.nb = nb
+
+        # --- Label view (rendered like P-touch)
+        lv = ttk.Frame(nb)
+        nb.add(lv, text="Label view")
+        tb = ttk.Frame(lv)
+        tb.pack(fill="x", pady=(4, 2))
+        ttk.Label(tb, text="Zoom:").pack(side="left")
+        self.zoom = tk.StringVar(value="Fit")
+        zc = ttk.Combobox(tb, textvariable=self.zoom, width=6, state="readonly",
+                          values=["Fit", "50%", "75%", "100%", "150%", "200%", "300%"])
+        zc.pack(side="left", padx=4)
+        zc.bind("<<ComboboxSelected>>", lambda e: self.render_labels())
+        ttk.Label(tb, text="Show up to").pack(side="left", padx=(10, 2))
+        self.max_show = tk.StringVar(value="50")
+        ms = ttk.Combobox(tb, textvariable=self.max_show, width=5, state="readonly", values=["10", "50", "200", "1000"])
+        ms.pack(side="left")
+        ms.bind("<<ComboboxSelected>>", lambda e: self.render_labels())
+        ttk.Label(tb, text="labels").pack(side="left", padx=2)
+        cf = ttk.Frame(lv)
+        cf.pack(fill="both", expand=True)
+        self.cv = tk.Canvas(cf, background=self.pal["canvas"], highlightthickness=0,
+                            yscrollincrement=15, xscrollincrement=15)
+        cys = ttk.Scrollbar(cf, orient="vertical", command=self.cv.yview)
+        cxs = ttk.Scrollbar(cf, orient="horizontal", command=self.cv.xview)
+        self.cv.configure(yscrollcommand=cys.set, xscrollcommand=cxs.set)
+        self.cv.grid(row=0, column=0, sticky="nsew")
+        cys.grid(row=0, column=1, sticky="ns")
+        cxs.grid(row=1, column=0, sticky="ew")
+        cf.rowconfigure(0, weight=1)
+        cf.columnconfigure(0, weight=1)
+        self.cv.bind("<Configure>", lambda e: self._schedule_render())
+        self.bind("<Map>", lambda e: self.after(80, self._fix_sash) if e.widget is self else None, add="+")
+        self.cv.bind("<Button-1>", self._label_clicked)
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self._highlight_selected())
+        self._render_job = None
+        self._label_boxes = []   # (x0, y0, x1, y1, rec_index, row_index)
+
+        # --- List view (text)
+        pf = ttk.Frame(nb)
+        nb.add(pf, text="List")
+        self.prev = ttk.Treeview(pf, show="headings", style="Data.Treeview")
+        pys = ttk.Scrollbar(pf, orient="vertical", command=self.prev.yview)
+        pxs = ttk.Scrollbar(pf, orient="horizontal", command=self.prev.xview)
+        self.prev.configure(yscrollcommand=pys.set, xscrollcommand=pxs.set)
+        self.prev.grid(row=0, column=0, sticky="nsew")
+        pys.grid(row=0, column=1, sticky="ns")
+        pxs.grid(row=1, column=0, sticky="ew")
+        pf.rowconfigure(0, weight=1)
+        pf.columnconfigure(0, weight=1)
+        self.tree_grid = TableGrid(self.tree)
+        self.prev_grid = TableGrid(self.prev)
+
+        bot = ttk.Frame(self, padding=8)
+        bot.pack(side="bottom", fill="x", before=body)  # always visible, even in a short window
+        self.status = ttk.Label(bot, text="")
+        self.status.pack(side="left", fill="x", expand=True)
+        self.open_menu_btn = ttk.Button(bot, text="▾", width=3, command=self._post_open_menu)
+        self.open_menu_btn.pack(side="right")
+        self.open_btn = ttk.Button(bot, text="Open in P-touch", command=self.open_last)
+        self.open_btn.pack(side="right", padx=(4, 0))
+        ttk.Button(bot, text="Save labels as…", command=self.save_labels_as).pack(side="right", padx=4)
+        ttk.Button(bot, text="Generate labels", command=self.generate).pack(side="right", padx=4)
+        ttk.Button(bot, text="🖨 Print…", command=self.print_dialog).pack(side="right", padx=(4, 12))
+
+    # ---------------------------------------------------------- mouse wheel
+    def _install_wheel(self):
+        """Windows sends the wheel to the widget with keyboard focus; make it scroll
+        whatever is under the mouse instead, in every window of the tool."""
+        self._tp_acc = {}
+        for cls in ("all", "Treeview", "Canvas", "Listbox", "Text", "TCombobox", "TSpinbox", "Spinbox"):
+            self.bind_class(cls, "<MouseWheel>", lambda e: self._on_wheel(e, False))
+            self.bind_class(cls, "<Shift-MouseWheel>", lambda e: self._on_wheel(e, True))
+            try:  # Tk 9: laptop touchpads send TouchpadScroll, not MouseWheel
+                self.bind_class(cls, "<TouchpadScroll>", self._on_touchpad)
+            except tk.TclError:
+                pass
+
+    def _scroll_target(self, e):
+        try:
+            w = self.winfo_containing(e.x_root, e.y_root)
+        except (KeyError, tk.TclError):
+            return None
+        while w is not None:
+            if isinstance(w, (ttk.Treeview, tk.Canvas, tk.Listbox, tk.Text)):
+                return w
+            w = w.master
+        return None
+
+    def _on_touchpad(self, e):
+        """Two-finger touchpad scrolling: add up the finger movement and scroll smoothly
+        (about one row / 15 px of movement), whatever the pointer is over."""
+        w = self._scroll_target(e)
+        if w is None:
+            return "break"
+        try:
+            dx, dy = (int(v) for v in self.tk.splitlist(self.tk.call("::tk::PreciseScrollDeltas", e.delta)))
+        except (tk.TclError, ValueError):
+            return "break"
+        step = 15
+        ax, ay = self._tp_acc.get(str(w), (0, 0))
+        ax, ay = ax - dx, ay - dy
+        ux, uy = int(ax / step), int(ay / step)
+        try:
+            if uy:
+                w.yview_scroll(uy, "units")
+            if ux:
+                w.xview_scroll(ux, "units")
+        except tk.TclError:
+            pass
+        self._tp_acc[str(w)] = (ax - ux * step, ay - uy * step)
+        return "break"
+
+    def _on_wheel(self, e, horizontal):
+        try:
+            w = self.winfo_containing(e.x_root, e.y_root)
+        except (KeyError, tk.TclError):  # pointer over a combobox drop-down etc.
+            w = None
+        if w is None:
+            return "break"
+        steps = -1 if e.delta > 0 else 1
+        if abs(e.delta) >= 240:
+            steps *= abs(e.delta) // 120
+        if isinstance(w, ttk.Spinbox) or w.winfo_class() in ("TSpinbox", "Spinbox"):
+            if str(w.cget("state")) != "disabled":  # wheel over a number box steps the number
+                w.event_generate("<<Increment>>" if steps < 0 else "<<Decrement>>")
+            return "break"
+        if w.winfo_class() == "TCombobox":
+            return "break"  # never change a drop-down's value by accident
+        if w.winfo_class() == "Canvas":
+            steps *= 4  # canvases scroll in 15 px units
+        while w is not None:
+            if isinstance(w, (ttk.Treeview, tk.Canvas, tk.Listbox, tk.Text)):
+                try:
+                    (w.xview_scroll if horizontal else w.yview_scroll)(steps, "units")
+                except tk.TclError:
+                    pass
+                return "break"
+            w = w.master
+        return "break"
+
+    # ---------------------------------------------------------- theme
+    def _toplevel(self, maximizable=False):
+        """Dialog window: themed, in front of the main window, keyboard focus inside.
+        maximizable=True keeps the normal Minimize/Maximize buttons (a 'transient'
+        window on Windows only gets the X)."""
+        win = tk.Toplevel(self)
+        win.withdraw()
+        win.configure(background=self.pal["bg"])
+        if not maximizable:
+            win.transient(self)
+        if self.dark.get():
+            win.update_idletasks()
+            set_dark_titlebar(win, True, repaint=False)  # set before it is shown: no flicker, no lost focus
+        win.deiconify()
+        win.lift()
+        return win
+
+    def apply_theme(self, save=True):
+        dark = self.dark.get()
+        self.pal = p = PALETTES["dark" if dark else "light"]
+        st = ttk.Style(self)
+        if dark:
+            st.theme_use("clam")
+            bg, fg, field, border = p["bg"], p["fg"], p["field"], p["border"]
+            st.configure(".", background=bg, foreground=fg, fieldbackground=field, bordercolor=border,
+                         darkcolor=bg, lightcolor=bg, troughcolor=p["panel"], focuscolor=p["select"],
+                         selectbackground=p["select"], selectforeground=p["selectfg"],
+                         insertcolor=fg, arrowcolor=fg, indicatorcolor=field)
+            st.map(".", foreground=[("disabled", p["disabled"])], background=[("disabled", bg)])
+            st.configure("TButton", background=p["button"], bordercolor=border, padding=(8, 3))
+            st.map("TButton", background=[("disabled", bg), ("pressed", p["select"]), ("active", p["active"])],
+                   foreground=[("disabled", p["disabled"])])
+            for w in ("TEntry", "TSpinbox", "TCombobox"):
+                st.configure(w, fieldbackground=field, foreground=fg, background=p["button"],
+                             insertcolor=fg, bordercolor=border, arrowcolor=fg)
+                st.map(w, fieldbackground=[("readonly", field), ("disabled", bg)],
+                       foreground=[("readonly", fg), ("disabled", p["disabled"])],
+                       background=[("active", p["active"]), ("readonly", p["button"])],
+                       selectbackground=[("readonly", p["select"])],
+                       selectforeground=[("readonly", p["selectfg"])])
+            st.configure("Treeview", background=field, fieldbackground=field, foreground=fg, bordercolor=border)
+            st.map("Treeview", background=[("selected", p["select"])], foreground=[("selected", p["selectfg"])])
+            st.configure("Treeview.Heading", background=p["heading"], foreground=fg, bordercolor=border)
+            st.map("Treeview.Heading", background=[("active", p["active"])])
+            st.configure("TNotebook", background=bg, bordercolor=border)
+            st.configure("TNotebook.Tab", background=p["panel"], foreground=p["hint"], bordercolor=border, padding=(8, 2))
+            st.map("TNotebook.Tab", background=[("selected", bg)], foreground=[("selected", fg)])
+            st.configure("TLabelframe", background=bg, bordercolor=border)
+            st.configure("TLabelframe.Label", background=bg, foreground=fg)
+            for w in ("TCheckbutton", "TRadiobutton"):
+                st.configure(w, background=bg, foreground=fg, indicatorbackground=field, indicatorforeground=fg)
+                st.map(w, background=[("active", bg)], indicatorbackground=[("selected", p["select"]), ("active", p["active"])])
+            for w in ("Vertical.TScrollbar", "Horizontal.TScrollbar"):
+                st.configure(w, background=p["button"], troughcolor=bg, bordercolor=border, arrowcolor=fg)
+                st.map(w, background=[("active", p["active"])])
+            st.configure("TPanedwindow", background=bg)
+            st.configure("Sash", background=p["border"], sashthickness=6)
+        else:
+            try:
+                st.theme_use("vista")
+            except tk.TclError:
+                st.theme_use("clam")
+        st.configure("Hint.TLabel", foreground=p["hint"])
+        st.configure("Ok.TLabel", foreground=p["ok"])
+        st.configure("Err.TLabel", foreground=p["err"])
+        if dark:
+            st.configure("TLabel", foreground=p["fg"])
+        # plain Tk parts
+        self.configure(background=p["bg"])
+        self.option_add("*Toplevel.background", p["bg"])
+        for opt, val in (("background", p["field"]), ("foreground", p["fg"]),
+                         ("selectBackground", p["select"]), ("selectForeground", p["selectfg"])):
+            self.option_add(f"*TCombobox*Listbox.{opt}", val)
+        for cb in (self.tpl_cb, self.preset_cb, getattr(self, "rack_cb", None)):
+            if cb is None:
+                continue
+            try:  # recolour drop-down lists that were already opened
+                pop = self.tk.eval(f"ttk::combobox::PopdownWindow {cb}")
+                self.tk.call(f"{pop}.f.l", "configure", "-background", p["field"], "-foreground", p["fg"],
+                             "-selectbackground", p["select"], "-selectforeground", p["selectfg"])
+            except tk.TclError:
+                pass
+        # table look (both themes): bigger rows, bold headings, stripes, grid lines
+        st.configure("Data.Treeview", rowheight=24, font=("Segoe UI", 10))
+        st.configure("Data.Treeview.Heading", font=("Segoe UI", 10, "bold"))
+        if dark:
+            st.configure("Data.Treeview", background=p["field"], fieldbackground=p["field"], foreground=p["fg"])
+            st.configure("Data.Treeview.Heading", background=p["heading"], foreground=p["fg"])
+        st.map("Data.Treeview", background=[("selected", p["select"])], foreground=[("selected", p["selectfg"])])
+        stripe = "#26272b" if dark else "#f1f5fa"
+        self._table_colors = {"stripe": stripe, "muted": "#8a8f98" if dark else "#8a8f98",
+                              "dup": "#ffb74d" if dark else "#d35400", "ph": "#7fb3ff" if dark else "#1a5fb4",
+                              "grid": "#3c3f45" if dark else "#d5dbe3"}
+        for tree in (getattr(self, "tree", None), getattr(self, "prev", None)):
+            if tree is None:
+                continue
+            tree.tag_configure("stripe", background=stripe)
+            tree.tag_configure("muted", foreground=self._table_colors["muted"], font=("Segoe UI", 10, "italic"))
+            tree.tag_configure("dup", foreground=self._table_colors["dup"], font=("Segoe UI", 10, "bold"))
+        for g in (getattr(self, "tree_grid", None), getattr(self, "prev_grid", None)):
+            if g:
+                g.set_color(self._table_colors["grid"])
+        if hasattr(self, "tree"):
+            self._style_rows()
+        if hasattr(self, "cv"):
+            self.cv.configure(background=p["canvas"])
+            self._schedule_render()
+        if dark or save:
+            set_dark_titlebar(self, dark)
+        if save:
+            save_settings(dark=dark)
+
+    def say(self, text, ok=True):
+        self.status.config(text=text, style="Ok.TLabel" if ok else "Err.TLabel")
+
+    # ---------------------------------------------------------- templates
+    def refresh_templates(self, select=None):
+        names = [os.path.splitext(n)[0] for n in list_templates()]
+        self.tpl_cb["values"] = names
+        pick = select or (self.tpl.name if self.tpl else None) or ("cat6wrap" if "cat6wrap" in names else (names[0] if names else ""))
+        if pick:
+            self.tpl_var.set(pick)
+            self.load_template(pick, keep_rows=False)
+        else:
+            self.say("No templates found. Use 'Add template…' to add a .lbx file.", ok=False)
+
+    def load_template(self, name, keep_rows=True):
+        path = os.path.join(TEMPLATE_DIR, name + ".lbx")
+        try:
+            tpl = Template(path)
+        except Exception as ex:  # noqa: BLE001
+            messagebox.showerror("Template", f"Could not read {name}.lbx:\n{ex}")
+            return
+        old_rows = self.rows() if keep_rows and self.tpl else []
+        self.tpl = tpl
+        try:
+            self.renderer = LabelRenderer(tpl.xml)
+        except Exception:  # noqa: BLE001 - preview is best effort
+            self.renderer = None
+        self.cols = tpl.fields + [NOTE]
+        self.tree.delete(*self.all_iids())
+        self._order = None
+        self._sort = None
+        for tree, cols in ((self.tree, self.cols), (self.prev, tpl.fields + ["Copy"])):
+            tree.delete(*tree.get_children())
+            tree["columns"] = cols
+            for c in cols:
+                tree.heading(c, text=c + (" (not printed)" if c == NOTE else ""), anchor="center",
+                             command=(lambda c=c: self.sort_by(c)) if tree is self.tree else "")
+                if c == NOTE:  # free text: wide by default, takes any spare room
+                    tree.column(c, width=340, minwidth=120, anchor="w", stretch=True)
+                else:
+                    tree.column(c, width=60 if c == "Copy" else max(90, min(180, len(c) * 9 + 30)),
+                                anchor="center", stretch=len(cols) <= 6)
+        # keep rows whose fields still exist
+        self.set_rows([r for r in old_rows if any(r.get(f) for f in tpl.fields)])
+        self.after(50, self._fix_sash)
+        if not tpl.has_db or not tpl.fields:
+            self.tpl_info.config(text="⚠ Not linked to a database — can't batch. "
+                                      "Link it in P-touch: File > Database > Connect.", style="Err.TLabel")
+        else:
+            self.tpl_info.config(text=f"{tpl.info}  •  {len(tpl.fields)} field(s)"
+                                      + ("" if tpl.has_header else "  •  no header row"), style="Hint.TLabel")
+        if self.v["base_name"].get() in ("", "Labels") or not keep_rows:
+            self.v["base_name"].set(name + "_batch")
+        self.update_preview()
+
+    def add_template(self):
+        paths = filedialog.askopenfilenames(title="Add P-touch templates",
+                                            filetypes=[("P-touch label", "*.lbx")])
+        last = None
+        for p in paths:
+            dst = os.path.join(TEMPLATE_DIR, os.path.basename(p))
+            if os.path.abspath(p) != os.path.abspath(dst):
+                if os.path.exists(dst) and not messagebox.askyesno(
+                        "Replace?", f"{os.path.basename(p)} is already in the template folder. Replace it?"):
+                    continue
+                shutil.copy2(p, dst)
+            last = os.path.splitext(os.path.basename(p))[0]
+        if last:
+            self.refresh_templates(select=last)
+            self.say(f"Added template '{last}'.")
+
+    # ---------------------------------------------------------- rows
+    def rows(self):
+        out = []
+        for iid in self.all_iids():
+            vals = self.tree.item(iid, "values")
+            row = {c: str(vals[i]) if i < len(vals) else "" for i, c in enumerate(self.cols)}
+            if any(row[c].strip() for c in self.cols if c != NOTE):
+                out.append(row)
+        return out
+
+    def set_rows(self, rows):
+        self.tree.delete(*self.all_iids())
+        self._order = None
+        for r in rows:
+            self.tree.insert("", "end", values=[r.get(c, "") for c in self.cols])
+        self.apply_filter()
+        self.update_preview()
+
+    def add_row(self):
+        self._push()
+        iid = self.tree.insert("", "end", values=[""] * len(self.cols))
+        self.tree.selection_set(iid)
+        self.tree.see(iid)
+        self.after(50, lambda: self._open_editor(iid, "#1"))
+
+    def dup_rows(self):
+        sel = self.tree.selection()
+        if sel:
+            self._push()
+        for iid in sel:
+            idx = self.tree.index(iid)
+            self.tree.insert("", idx + len(sel), values=self.tree.item(iid, "values"))
+        self.update_preview()
+
+    def del_rows(self):
+        if self.tree.selection():
+            self._push()
+        for iid in self.tree.selection():
+            self.tree.delete(iid)
+        self.update_preview()
+
+    def clear_rows(self):
+        if self.all_iids() and messagebox.askyesno("Clear", "Remove all rows?"):
+            self._push()
+            self.tree.delete(*self.all_iids())
+            self._order = None
+            self.update_preview()
+
+    def move(self, d):
+        sel = list(self.tree.selection())
+        if sel:
+            self._push()
+            self._clear_sort_arrows()
+        if d > 0:
+            sel.reverse()
+        for iid in sel:
+            self.tree.move(iid, "", max(0, self.tree.index(iid) + d))
+        self.update_preview()
+
+    def paste_rows(self):
+        """Paste cells copied from Excel. Columns go in table order."""
+        try:
+            text = self.clipboard_get()
+        except tk.TclError:
+            return
+        lines = [l for l in text.splitlines() if l.strip()]
+        if lines:
+            self._push()
+        added = 0
+        for i, line in enumerate(lines):
+            parts = [p.strip() for p in line.split("\t")]
+            if i == 0 and self.tpl and parts and parts[0] in self.tpl.fields:
+                continue  # header row
+            parts += [""] * len(self.cols)
+            self.tree.insert("", "end", values=parts[:len(self.cols)])
+            added += 1
+        self.say(f"Pasted {added} row(s). Columns are filled left to right: {', '.join(self.cols[:4])}…")
+        self.update_preview()
+
+    def import_file(self):
+        p = filedialog.askopenfilename(title="Import rows", filetypes=[("Excel / CSV", "*.xlsx *.xlsm *.csv")])
+        if not p or not self.tpl:
+            return
+        try:
+            rows = read_table_file(p, self.tpl.fields, self.tpl.has_header)
+        except Exception as ex:  # noqa: BLE001
+            messagebox.showerror("Import", str(ex))
+            return
+        secs = split_sections(rows, self.tpl.fields)
+        if len(secs) > 1:
+            secs = self.pick_sections(secs, os.path.basename(p))
+            if not secs:
+                return
+        n = 0
+        self._push()
+        for s in secs:
+            for r in s["rows"]:
+                self.tree.insert("", "end", values=[r.get(c, "") for c in self.cols])
+                n += 1
+        self.say(f"Imported {n} row(s) from {os.path.basename(p)}.")
+        self.update_preview()
+
+    def pick_sections(self, secs, title):
+        """Modal list of sections with a search box. Returns the chosen ones."""
+        win = self._toplevel()
+        win.title(f"Pick section(s) — {title}")
+        win.geometry("620x520")
+        win.transient(self)
+        win.grab_set()
+        ttk.Label(win, text="Pick the section(s) to load. Ctrl/Shift-click for several.").pack(anchor="w", padx=10, pady=(10, 2))
+        q = tk.StringVar()
+        ent = ttk.Entry(win, textvariable=q)
+        ent.pack(fill="x", padx=10)
+        ttk.Label(win, text="Type to search, e.g. 104b01, DMR, Group 4", style="Hint.TLabel").pack(anchor="w", padx=10)
+        fr = ttk.Frame(win)
+        fr.pack(fill="both", expand=True, padx=10, pady=6)
+        lb = tk.Listbox(fr, selectmode="extended", activestyle="none", font=("Segoe UI", 10),
+                        background=self.pal["field"], foreground=self.pal["fg"],
+                        selectbackground=self.pal["select"], selectforeground=self.pal["selectfg"],
+                        highlightthickness=0, borderwidth=1, relief="solid")
+        sb = ttk.Scrollbar(fr, orient="vertical", command=lb.yview)
+        lb.configure(yscrollcommand=sb.set)
+        lb.pack(side="left", fill="both", expand=True)
+        sb.pack(side="left", fill="y")
+        shown = []
+
+        def refresh(*_):
+            lb.delete(0, "end")
+            shown.clear()
+            terms = q.get().lower().split()
+            for s in secs:
+                if all(t in s["name"].lower() for t in terms):
+                    shown.append(s)
+                    lb.insert("end", f"{s['name']}   ({len(s['rows'])} labels)")
+        q.trace_add("write", refresh)
+        refresh()
+        result = []
+
+        def done(all_shown=False):
+            idx = range(len(shown)) if all_shown else lb.curselection()
+            result.extend(shown[i] for i in idx)
+            win.destroy()
+
+        lb.bind("<Double-1>", lambda e: done())
+        ent.bind("<Return>", lambda e: done() if lb.curselection() else None)
+        bf = ttk.Frame(win)
+        bf.pack(fill="x", padx=10, pady=(0, 10))
+        ttk.Button(bf, text="Load selected", command=done).pack(side="right", padx=4)
+        ttk.Button(bf, text="Load all shown", command=lambda: done(True)).pack(side="right", padx=4)
+        ttk.Button(bf, text="Cancel", command=win.destroy).pack(side="right", padx=4)
+        ent.focus_set()
+        self.wait_window(win)
+        return result
+
+    def fill_dialog(self):
+        if not self.tpl:
+            return
+        win = self._toplevel()
+        win.title("Fill column")
+        win.transient(self)
+        win.grab_set()
+        pad = dict(padx=8, pady=4)
+        col = tk.StringVar(value=self.cols[0])
+        pat = tk.StringVar(value="{rack}.SW1.{n}")
+        start = tk.StringVar(value="1")
+        step = tk.StringVar(value="1")
+        scope = tk.StringVar(value="sel" if self.tree.selection() else "all")
+        newn = tk.StringVar(value="24")
+        ttk.Label(win, text="Column:").grid(row=0, column=0, sticky="e", **pad)
+        ttk.Combobox(win, textvariable=col, values=self.cols, state="readonly", width=24).grid(row=0, column=1, sticky="w", **pad)
+        ttk.Label(win, text="Pattern:").grid(row=1, column=0, sticky="e", **pad)
+        ttk.Entry(win, textvariable=pat, width=30).grid(row=1, column=1, sticky="w", **pad)
+        ttk.Label(win, text="{n} counter   {n:02} = 01, 02…   {rack} = R01   {rack+1} = next rack   {rackno} = 01",
+                  style="Hint.TLabel").grid(row=2, column=0, columnspan=2, sticky="w", padx=8)
+        f = ttk.Frame(win)
+        f.grid(row=3, column=0, columnspan=2, sticky="w", **pad)
+        ttk.Label(f, text="Start n:").pack(side="left")
+        ttk.Entry(f, textvariable=start, width=6).pack(side="left", padx=4)
+        ttk.Label(f, text="Step:").pack(side="left", padx=(10, 0))
+        ttk.Entry(f, textvariable=step, width=6).pack(side="left", padx=4)
+        sf = ttk.LabelFrame(win, text="Apply to", padding=6)
+        sf.grid(row=4, column=0, columnspan=2, sticky="ew", **pad)
+        ttk.Radiobutton(sf, text="Selected rows", value="sel", variable=scope).grid(row=0, column=0, sticky="w")
+        ttk.Radiobutton(sf, text="All shown rows", value="all", variable=scope).grid(row=1, column=0, sticky="w")
+        ttk.Radiobutton(sf, text="Add new rows:", value="new", variable=scope).grid(row=2, column=0, sticky="w")
+        ttk.Entry(sf, textvariable=newn, width=6).grid(row=2, column=1, sticky="w")
+
+        def ok():
+            try:
+                n, st = int(start.get()), int(step.get())
+            except ValueError:
+                messagebox.showerror("Fill", "Start and step must be whole numbers.", parent=win)
+                return
+            ci = self.cols.index(col.get())
+            self._push()
+            if scope.get() == "new":
+                try:
+                    count = int(newn.get())
+                except ValueError:
+                    return
+                targets = [self.tree.insert("", "end", values=[""] * len(self.cols)) for _ in range(count)]
+            elif scope.get() == "sel":
+                targets = list(self.tree.selection())
+            else:
+                targets = list(self.tree.get_children())
+            for iid in targets:
+                vals = list(self.tree.item(iid, "values")) + [""] * len(self.cols)
+                vals = vals[:len(self.cols)]
+                vals[ci] = apply_counter(pat.get(), n)
+                self.tree.item(iid, values=vals)
+                n += st
+            win.destroy()
+            self.update_preview()
+            self.say(f"Filled {len(targets)} cell(s) in '{col.get()}'.")
+
+        ttk.Button(win, text="Fill", command=ok).grid(row=5, column=0, columnspan=2, pady=8)
+
+    def edit_cell(self, event):
+        if self.tree.identify("region", event.x, event.y) != "cell":
+            return
+        iid = self.tree.identify_row(event.y)
+        col = self.tree.identify_column(event.x)
+        if iid:
+            self._open_editor(iid, col)
+
+    def _open_editor(self, iid, col):
+        if self._editor:
+            self._editor.destroy()
+        self.tree.see(iid)
+        bbox = self.tree.bbox(iid, col)
+        if not bbox:
+            return
+        x, y, w, h = bbox
+        ci = int(col[1:]) - 1
+        vals = list(self.tree.item(iid, "values")) + [""] * len(self.cols)
+        vals = vals[:len(self.cols)]
+        e = ttk.Entry(self.tree)
+        e.insert(0, vals[ci])
+        e.select_range(0, "end")
+        e.place(x=x, y=y, width=w, height=h)
+        e.focus_set()
+        self._editor = e
+
+        def commit(move=0):
+            if self._editor is not e:
+                return
+            if vals[ci] != e.get():
+                self._push()
+            vals[ci] = e.get()
+            self.tree.item(iid, values=vals)
+            e.destroy()
+            self._editor = None
+            self.update_preview()
+            if move:
+                nci, target = ci + move, iid
+                if nci >= len(self.cols):
+                    nci, target = 0, self.tree.next(iid)
+                    if not target:
+                        return
+                self._open_editor(target, f"#{nci + 1}")
+
+        def cancel(_=None):
+            e.destroy()
+            self._editor = None
+
+        e.bind("<Return>", lambda ev: commit())
+        e.bind("<Tab>", lambda ev: (commit(1), "break")[1])
+        e.bind("<Escape>", cancel)
+        e.bind("<FocusOut>", lambda ev: commit())
+
+    def _template_picked(self):
+        self._push()
+        self.load_template(self.tpl_var.get())
+        self.auto_preset()
+
+    # ---------------------------------------------------------- column sort
+    def sort_by(self, col):
+        """Click a header: sort A→Z (numbers in order), click again for Z→A.
+        This reorders the rows (and so the print order); Ctrl+Z undoes it."""
+        if not self.tpl or col not in self.cols:
+            return
+        asc = not (self._sort and self._sort[0] == col and self._sort[1])
+        ci = self.cols.index(col)
+        full = self.all_iids()
+        if len(full) < 2:
+            return
+        self._push()
+        val = lambda iid: (list(self.tree.item(iid, "values")) + [""] * len(self.cols))[ci]
+        blanks = [i for i in full if not str(val(i)).strip()]
+        filled = sorted((i for i in full if str(val(i)).strip()), key=lambda i: natural_key(val(i)), reverse=not asc)
+        new = filled + blanks  # blank cells always at the bottom
+        for k, iid in enumerate(new):  # re-attaches hidden rows in the new order
+            self.tree.move(iid, "", k)
+        if self._order is not None:
+            self._order = None
+            self.apply_filter()
+        self._sort = (col, asc)
+        for c in self.cols:
+            label = c + (" (not printed)" if c == NOTE else "")
+            if c == col:
+                label += " ▲" if asc else " ▼"
+            self.tree.heading(c, text=label)
+        self.update_preview()
+        self.say(f"Sorted by {col} ({'A→Z' if asc else 'Z→A'}). This is also the print order — Ctrl+Z to undo.")
+
+    def _clear_sort_arrows(self):
+        if getattr(self, "_sort", None):
+            self._sort = None
+            for c in self.cols:
+                self.tree.heading(c, text=c + (" (not printed)" if c == NOTE else ""))
+
+    # ---------------------------------------------------------- search filter
+    def all_iids(self):
+        """Every row in table order, including rows hidden by the search."""
+        if self._order is None:
+            return list(self.tree.get_children())
+        self._sync_order()
+        return list(self._order)
+
+    def _sync_order(self):
+        """Fold edits made while filtered (add, delete, move) into the full order."""
+        vis = list(self.tree.get_children())
+        order = [i for i in self._order if self.tree.exists(i)]
+        known = set(order)
+        vis_known = [i for i in vis if i in known]
+        vis_set = set(vis_known)
+        slots = [k for k, i in enumerate(order) if i in vis_set]
+        for k, i in zip(slots, vis_known):
+            order[k] = i
+        prev = None  # place new visible rows right after the row above them
+        for i in vis:
+            if i not in known:
+                pos = order.index(prev) + 1 if prev in order else len(order)
+                order.insert(pos, i)
+                known.add(i)
+            prev = i
+        self._order = order
+
+    def _schedule_filter(self):
+        if self._filter_job:
+            self.after_cancel(self._filter_job)
+        self._filter_job = self.after(120, self.apply_filter)
+
+    def apply_filter(self):
+        self._filter_job = None
+        if not hasattr(self, "filter_var"):
+            return
+        terms = self.filter_var.get().lower().split()
+        if not terms:
+            if self._order is not None:
+                for k, iid in enumerate(self.all_iids()):
+                    self.tree.move(iid, "", k)
+                self._order = None
+            self.filter_info.config(text="")
+            return
+        full = self.all_iids()
+        self._order = full
+        shown = 0
+        for iid in full:
+            text = " ".join(str(v) for v in self.tree.item(iid, "values")).lower()
+            if all(t in text for t in terms):
+                self.tree.move(iid, "", "end")
+                shown += 1
+            else:
+                self.tree.detach(iid)
+        self.filter_info.config(text=f"{shown} of {len(full)} rows")
+
+    # ---------------------------------------------------------- single rack
+    def _rack_list(self):
+        return [f"{self.v['rack_prefix'].get()}{r}" for r in parse_racks(self.v["racks"].get())]
+
+    def _refresh_rack_list(self):
+        if not hasattr(self, "rack_cb"):
+            return
+        names = self._rack_list()
+        self.rack_cb["values"] = ["All racks"] + names
+        if self.rack_pick.get() not in names:
+            self.rack_pick.set("All racks")
+
+    def _racks_for_print(self):
+        one = self.rack_pick.get() if hasattr(self, "rack_pick") else "All racks"
+        names = self._rack_list()
+        if one in names:
+            return parse_racks(self.v["racks"].get())[names.index(one)]
+        return self.v["racks"].get()
+
+    def _rack_changed(self):
+        one = self.rack_pick.get()
+        self.update_preview()
+        self.say("Printing all racks." if one == "All racks"
+                 else f"Printing only {one}. Generate adds _{one} to the file name.")
+
+    # ---------------------------------------------------------- undo / redo
+    def _snapshot(self):
+        return (self.tpl.name if self.tpl else "",
+                [tuple(self.tree.item(i, "values")) for i in self.all_iids()])
+
+    def _push(self):
+        if not self.tpl:
+            return
+        snap = self._snapshot()
+        if self._undo and self._undo[-1] == snap:
+            return
+        self._undo.append(snap)
+        del self._undo[:-200]
+        self._redo.clear()
+        self._undo_buttons()
+
+    def _restore(self, snap):
+        name, vals = snap
+        if self.tpl and name and name != self.tpl.name:
+            self.tpl_var.set(name)
+            self.load_template(name, keep_rows=False)
+        self.tree.delete(*self.all_iids())
+        self._order = None
+        self._clear_sort_arrows()
+        for v in vals:
+            self.tree.insert("", "end", values=v)
+        self.apply_filter()
+        self.update_preview()
+
+    def undo(self):
+        if not self._undo:
+            return
+        self._redo.append(self._snapshot())
+        self._restore(self._undo.pop())
+        self._undo_buttons()
+        self.say("Undone.")
+
+    def redo(self):
+        if not self._redo:
+            return
+        self._undo.append(self._snapshot())
+        self._restore(self._redo.pop())
+        self._undo_buttons()
+        self.say("Redone.")
+
+    def _undo_buttons(self):
+        self.undo_btn.config(state="normal" if self._undo else "disabled")
+        self.redo_btn.config(state="normal" if self._redo else "disabled")
+
+    def _key_undo(self, fn):
+        w = self.focus_get()
+        if isinstance(w, (tk.Entry, ttk.Entry, ttk.Spinbox, ttk.Combobox)) and w is not self._editor:
+            return None  # text boxes keep their own behaviour
+        if self._editor:
+            self._editor.event_generate("<Return>")
+        fn()
+        return "break"
+
+    # ---------------------------------------------------------- iterate
+    def iterate_dialog(self):
+        """Continue a series: copies the selected row(s) and adds to the last
+        number in the chosen columns (SW1.45 -> SW1.46, U01 -> U02)."""
+        if not self.tpl:
+            return
+        kids = self.tree.get_children()
+        if not kids:
+            messagebox.showinfo("Iterate", "Add a row first, then Iterate continues the numbering.")
+            return
+        sel = [i for i in kids if i in self.tree.selection()] or [kids[-1]]
+        win = self._toplevel()
+        win.title("Iterate")
+        win.transient(self)
+        win.grab_set()
+        win.resizable(False, False)
+        pad = dict(padx=8, pady=4)
+        first = [str(v) for v in self.tree.item(sel[0], "values")] or [""]
+        ttk.Label(win, text=f"Continue the series from {len(sel)} selected row(s).\n"
+                            f"Example: {first[0]}  ->  {bump_number(first[0], len(sel))}",
+                  justify="left").grid(row=0, column=0, columnspan=4, sticky="w", **pad)
+        count = tk.StringVar(value=getattr(self, "_iter_count", "1"))
+        step = tk.StringVar(value=str(len(sel)))
+        ttk.Label(win, text="New copies:").grid(row=1, column=0, sticky="e", **pad)
+        ce = ttk.Spinbox(win, from_=1, to=500, textvariable=count, width=6)
+        ce.grid(row=1, column=1, sticky="w", **pad)
+        ttk.Label(win, text="Step:").grid(row=1, column=2, sticky="e", **pad)
+        ttk.Spinbox(win, from_=-100, to=100, textvariable=step, width=6).grid(row=1, column=3, sticky="w", **pad)
+        cf = ttk.LabelFrame(win, text="Count up in these columns", padding=6)
+        cf.grid(row=2, column=0, columnspan=4, sticky="ew", **pad)
+        remembered = getattr(self, "_iter_cols", {}).get(self.tpl.name)
+        checks = {}
+        for i, c in enumerate(self.tpl.fields):
+            has_num = False
+            for r in sel:
+                vals = self.tree.item(r, "values")
+                if i < len(vals) and re.search(r"\d", str(vals[i])):
+                    has_num = True
+            on = (c in remembered) if remembered is not None else has_num
+            checks[c] = tk.BooleanVar(value=on)
+            ttk.Checkbutton(cf, text=c, variable=checks[c]).grid(row=i // 3, column=i % 3, sticky="w", padx=4)
+        ttk.Label(win, text="Unticked columns are copied as they are.", style="Hint.TLabel").grid(
+            row=3, column=0, columnspan=4, sticky="w", padx=8)
+
+        # rack number
+        prefix = self.v["rack_prefix"].get()
+        racks = parse_racks(self.v["racks"].get())
+        pick = self.rack_pick.get()
+        start_default = pick[len(prefix):] if pick.startswith(prefix) and pick != "All racks" else (racks[0] if racks else "01")
+        rf = ttk.LabelFrame(win, text="Rack number", padding=6)
+        rf.grid(row=4, column=0, columnspan=4, sticky="ew", **pad)
+        rack_on = tk.BooleanVar(value=getattr(self, "_iter_rack", False))
+        rstep = tk.StringVar(value=getattr(self, "_iter_rstep", "1"))
+        rstart = tk.StringVar(value=start_default)
+        ttk.Checkbutton(rf, text=f"Count up the rack too ({prefix}01 -> {prefix}02)", variable=rack_on).grid(
+            row=0, column=0, columnspan=4, sticky="w")
+        ttk.Label(rf, text="Rack step:").grid(row=1, column=0, sticky="e", padx=4, pady=2)
+        ttk.Spinbox(rf, from_=-50, to=50, textvariable=rstep, width=5).grid(row=1, column=1, sticky="w")
+        uses_ph = any("{rack" in str(v) for r in sel for v in self.tree.item(r, "values"))
+        if uses_ph:
+            ttk.Label(rf, text="Rows with {rack} become fixed racks, starting at:").grid(
+                row=2, column=0, columnspan=3, sticky="w", padx=4, pady=(4, 0))
+            ttk.Entry(rf, textvariable=rstart, width=6).grid(row=2, column=3, sticky="w", pady=(4, 0))
+
+        def ok(*_):
+            try:
+                n, st = int(count.get()), int(step.get())
+            except ValueError:
+                messagebox.showerror("Iterate", "Copies and step must be whole numbers.", parent=win)
+                return
+            do_rack = rack_on.get()
+            try:
+                rs = int(rstep.get()) if do_rack else 0
+                start_n = int(rstart.get()) if do_rack and uses_ph else 0
+            except ValueError:
+                messagebox.showerror("Iterate", "Rack step and start rack must be whole numbers.", parent=win)
+                return
+            width = max(2, len(rstart.get().strip()))
+            cols = [c for c in self.tpl.fields if checks[c].get()]
+            self._iter_count = count.get()
+            self._iter_cols = dict(getattr(self, "_iter_cols", {}), **{self.tpl.name: cols})
+            self._iter_rack, self._iter_rstep = do_rack, rstep.get()
+            self._push()
+            idxs = [self.cols.index(c) for c in cols]
+
+            def fix_rack(v, k):
+                """Rack k steps on from the start: placeholder -> fixed rack, or bump R01."""
+                if "{rack" in v:
+                    num = str(max(0, start_n + rs * k)).zfill(width)
+                    return resolve_rack(v, num, prefix)
+                return bump_rack(v, rs * k, prefix) if k else v
+
+            originals = [(iid, (list(self.tree.item(iid, "values")) + [""] * len(self.cols))[:len(self.cols)])
+                         for iid in sel]
+            if do_rack and uses_ph:  # first block becomes the start rack
+                for iid, vals in originals:
+                    self.tree.item(iid, values=[fix_rack(str(v), 0) if i < len(self.tpl.fields) else v
+                                                for i, v in enumerate(vals)])
+            pos = self.tree.index(sel[-1]) + 1
+            new = []
+            for r in range(1, n + 1):
+                for iid, base in originals:
+                    vals = list(base)
+                    for ci in idxs:
+                        vals[ci] = bump_number(str(vals[ci]), st * r)
+                    if do_rack:
+                        for ci in range(len(self.tpl.fields)):
+                            vals[ci] = fix_rack(str(vals[ci]), r)
+                    new.append(self.tree.insert("", pos, values=vals))
+                    pos += 1
+            win.destroy()
+            self.tree.selection_set(new)
+            self.tree.see(new[-1])
+            self.update_preview()
+            self.say(f"Added {len(new)} row(s). Ctrl+Z to undo.")
+
+        win.bind("<Return>", ok)
+        ttk.Button(win, text="Add rows", command=ok).grid(row=5, column=0, columnspan=4, pady=8)
+        ce.focus_set()
+        ce.selection_range(0, "end")
+
+    # ---------------------------------------------------------- preview / generate
+    def records(self):
+        return build_records(self.tpl.fields, self.rows(), self._racks_for_print(),
+                             self.v["rack_prefix"].get(), self.v["copies"].get(), self.v["order"].get())
+
+    def update_preview(self):
+        if not hasattr(self, "prev") or not self.tpl:
+            return
+        self.prev.delete(*self.prev.get_children())
+        try:
+            recs = self.records()
+        except (ValueError, KeyError):
+            self.count_lbl.config(text="Check the copies / racks values")
+            return
+        for i, r in enumerate(recs[:1000]):
+            self.prev.insert("", "end", values=[r[f] for f in self.tpl.fields] + [r["Copy"]],
+                             tags=("stripe",) if i % 2 else ())
+        self._style_rows()
+        rows = self.rows()
+        rk = sum(1 for r in rows if any("{rack" in r.get(f, "") for f in self.tpl.fields))
+        extra = f"  •  {rk} row(s) repeat per rack" if rk else "  •  no {rack} used"
+        self.count_lbl.config(text=f"{len(recs)} labels from {len(rows)} row(s){extra}")
+        self._recs = recs
+        self._schedule_render()
+
+    DEFAULT_SPLIT = 0.6  # table : preview = 60 : 40
+
+    def _restore_window(self):
+        """Last window size/position (kept on screen), else a large default."""
+        st = load_settings()
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        geo = st.get("window_geometry", "")
+        m = re.fullmatch(r"(\d+)x(\d+)([+-]-?\d+)([+-]-?\d+)", geo or "")
+        if m:
+            w, h, x, y = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+            w, h = min(w, sw), min(h, sh)
+            x, y = max(0, min(x, sw - 200)), max(0, min(y, sh - 120))
+            self.geometry(f"{w}x{h}+{x}+{y}")
+        else:
+            w, h = min(1600, int(sw * 0.9)), min(940, int(sh * 0.88))
+            self.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
+        if st.get("window_zoomed"):
+            self.after(50, lambda: self.state("zoomed"))
+        self._split = st.get("window_split", self.DEFAULT_SPLIT)
+        try:
+            self._split = min(0.8, max(0.3, float(self._split)))
+        except (TypeError, ValueError):
+            self._split = self.DEFAULT_SPLIT
+        self._split_applied = False
+
+    def _on_close(self):
+        try:
+            zoomed = self.state() == "zoomed"
+            data = {"window_zoomed": zoomed}
+            if not zoomed:
+                data["window_geometry"] = self.geometry()
+            b = getattr(self, "body", None)
+            if b and b.winfo_width() > 300:
+                data["window_split"] = round(b.sashpos(0) / b.winfo_width(), 3)
+            save_settings(**data)
+        except (tk.TclError, OSError):
+            pass
+        self.destroy()
+
+    def _fix_sash(self, tries=10):
+        """First layout: put the divider at the remembered / default split (60 % table).
+        Later (e.g. a wide 24-column template): never let the table be squeezed below 35 %."""
+        b = getattr(self, "body", None)
+        if not b:
+            return
+        w = b.winfo_width()
+        if w < 300:  # not laid out yet
+            if tries:
+                self.after(100, lambda: self._fix_sash(tries - 1))
+            return
+        try:
+            if not self._split_applied:
+                b.sashpos(0, int(w * self._split))
+                self._split_applied = True
+            elif b.sashpos(0) < w * 0.35:
+                b.sashpos(0, int(w * self.DEFAULT_SPLIT))
+        except tk.TclError:
+            pass
+
+    _MUTED = re.compile(r"not\s*use|spare|empty|unused|n/?a\b|reserved", re.I)
+
+    def _style_rows(self):
+        """Stripe the table, grey out spare / NOT USE rows and flag duplicate switch ports."""
+        if not self.tpl or not hasattr(self, "tree"):
+            return
+        nf = len(self.tpl.fields)
+        key_col = 0  # first column = the switch port / outlet / identifier
+        counts = {}
+        for iid in self.all_iids():
+            v = str((self.tree.item(iid, "values") or [""])[key_col]).strip()
+            if v and not v.isdigit():  # named ports (SW1.45); plain outlet numbers repeat per PDU
+                counts[v] = counts.get(v, 0) + 1
+        for i, iid in enumerate(self.tree.get_children()):
+            vals = [str(v) for v in self.tree.item(iid, "values")[:nf]]
+            tags = []
+            if i % 2:
+                tags.append("stripe")
+            filled = [v for v in vals[1:] if v.strip()]
+            key = vals[0].strip() if vals else ""
+            if key and counts.get(key, 0) > 1:
+                tags.append("dup")
+            elif (filled and all(self._MUTED.search(v) for v in filled)) or (vals and not any(v.strip() for v in vals)):
+                tags.append("muted")
+            self.tree.item(iid, tags=tags)
+        for g in (getattr(self, "tree_grid", None), getattr(self, "prev_grid", None)):
+            if g:
+                g.schedule()
+
+    # ---------------------------------------------------------- label view
+    def _schedule_render(self):
+        if not hasattr(self, "cv"):
+            return
+        if self._render_job:
+            self.after_cancel(self._render_job)
+        self._render_job = self.after(150, self.render_labels)
+
+    def render_labels(self):
+        self._render_job = None
+        cv = self.cv
+        cv.delete("all")
+        self._label_boxes = []
+        if not self.tpl or not getattr(self, "renderer", None):
+            return
+        r = self.renderer
+        recs = getattr(self, "_recs", [])
+        try:
+            limit = int(self.max_show.get())
+        except ValueError:
+            limit = 50
+        cw = max(200, cv.winfo_width())
+        gap, cap = 14, 16
+        z = self.zoom.get()
+        if z == "Fit":
+            # tall labels (PDU strips): two across, scroll down; wide labels: one across
+            s = (cw - 3 * gap) / (2 * r.W) if r.H > r.W * 1.5 else (cw - 2 * gap) / r.W
+            s = max(0.5, min(s, 12))
+        else:
+            s = int(z.rstrip("%")) / 100 * 96 / 72  # 100% = actual size on a 96-dpi screen
+        lw, lh = r.W * s, r.H * s
+        per_row = max(1, int((cw - gap) // (lw + gap)))
+        show = recs[:limit] if recs else [{}]
+        for i, rec in enumerate(show):
+            col, row = i % per_row, i // per_row
+            x = gap + col * (lw + gap)
+            y = gap + row * (lh + gap + cap)
+            if recs:
+                cv.create_text(x, y, anchor="nw", font=("Segoe UI", 8), fill=self.pal["caption"],
+                               text=f"#{i + 1}" + (f"  {rec.get('Rack', '')}" if rec.get("Rack") else "")
+                                    + (f"  copy {rec['Copy']}" if rec.get("Copy", 1) > 1 else ""))
+            r.draw(cv, x, y + cap, s, rec if recs else {f: f"<{f}>" for f in self.tpl.fields})
+            self._label_boxes.append((x, y + cap, x + lw, y + cap + lh, i, rec.get("_row", -1)))
+        if len(recs) > limit:
+            y = gap + ((len(show) - 1) // per_row + 1) * (lh + gap + cap)
+            cv.create_text(gap, y, anchor="nw", fill=self.pal["caption"], font=("Segoe UI", 9, "italic"),
+                           text=f"… {len(recs) - limit} more label(s) not shown (raise 'Show up to')")
+        bb = cv.bbox("all")
+        if bb:
+            cv.configure(scrollregion=(0, 0, bb[2] + gap, bb[3] + gap))
+        self._highlight_selected(scroll=False)
+
+    def _highlight_selected(self, scroll=True):
+        if not hasattr(self, "cv"):
+            return
+        self.cv.delete("hl")
+        sel = set(self.tree.selection())
+        if not sel:
+            return
+        # rows() skips blank rows; map item -> rows() index
+        mapping, n = {}, 0
+        for iid in self.all_iids():
+            vals = self.tree.item(iid, "values")
+            if any(str(v).strip() for v in vals[:len(self.tpl.fields)]):
+                mapping[iid] = n
+                n += 1
+        want = {mapping[i] for i in sel if i in mapping}
+        first = None
+        for x0, y0, x1, y1, _, ri in self._label_boxes:
+            if ri in want:
+                self.cv.create_rectangle(x0 - 3, y0 - 3, x1 + 3, y1 + 3, outline="#1a73e8", width=3, tags="hl")
+                first = first or (x0, y0)
+        if scroll and first:
+            bb = self.cv.bbox("all")
+            if bb and bb[3] > 0:
+                self.cv.yview_moveto(max(0, (first[1] - 30) / bb[3]))
+
+    def _label_clicked(self, e):
+        x, y = self.cv.canvasx(e.x), self.cv.canvasy(e.y)
+        for x0, y0, x1, y1, i, ri in self._label_boxes:
+            if x0 <= x <= x1 and y0 <= y <= y1 and ri >= 0:
+                kids = [iid for iid in self.all_iids()
+                        if any(str(v).strip() for v in self.tree.item(iid, "values")[:len(self.tpl.fields)])]
+                if ri < len(kids):
+                    if kids[ri] not in self.tree.get_children():
+                        self.filter_var.set("")  # row is hidden by the search: show everything
+                        self.apply_filter()
+                    self.tree.selection_set(kids[ri])
+                    self.tree.see(kids[ri])
+                return
+
+    def generate(self):
+        if not self.tpl:
+            return
+        rows = self.rows()
+        if not rows:
+            messagebox.showwarning("Nothing to do", "Add at least one row.")
+            return
+        base = re.sub(r'[\\/:*?"<>|]+', "_", self.v["base_name"].get().strip()) or "Labels"
+        one = self.rack_pick.get()
+        if one != "All racks" and one not in base:
+            base = f"{base}_{one}"
+        out_dir = self.v["out_dir"].get()
+        if os.path.exists(os.path.join(out_dir, base + ".lbx")) and not messagebox.askyesno(
+                "Overwrite?", f"{base}.lbx already exists in that folder.\nOverwrite it and its database?"):
+            return
+        self._write_labels(out_dir, base)
+
+    def print_dialog(self):
+        """Print straight to the label printer: every label, cut options, live preview."""
+        import base64
+        if not self.tpl or not getattr(self, "renderer", None):
+            return
+        try:
+            recs_all = self.records()
+        except (ValueError, KeyError):
+            messagebox.showwarning("Print", "Check the copies / racks values.")
+            return
+        if not recs_all:
+            messagebox.showwarning("Print", "Add at least one row.")
+            return
+        try:
+            printers = list_printers()
+        except OSError:
+            printers = []
+        if not printers:
+            messagebox.showerror("Print", "No printers are installed. Install the Brother label printer driver first.")
+            return
+        mapping, n = {}, 0
+        for iid in self.all_iids():
+            if any(str(v).strip() for v in self.tree.item(iid, "values")[:len(self.tpl.fields)]):
+                mapping[iid] = n
+                n += 1
+        sel_rows = {mapping[i] for i in self.tree.selection() if i in mapping}
+        recs_sel = [rc for rc in recs_all if rc.get("_row") in sel_rows]
+        r = self.renderer
+        tape_mm, len_mm = r.tape_pt / 72 * 25.4, r.length_pt / 72 * 25.4
+        st = load_settings()
+
+        def saved_base(printer):
+            b64 = st.get("printer_devmode", {}).get(printer)
+            try:
+                return base64.b64decode(b64) if b64 else None
+            except ValueError:
+                return None
+
+        win = self._toplevel(maximizable=True)
+        win.title("Print labels")
+        win.minsize(820, 520)
+        win.geometry("980x620")
+        left = ttk.Frame(win, padding=(12, 10, 6, 10))
+        left.pack(side="left", fill="y")
+        right = ttk.LabelFrame(win, text="Print preview — as it comes out of the printer", padding=6)
+        right.pack(side="left", fill="both", expand=True, padx=(6, 12), pady=10)
+        pad = dict(pady=3)
+
+        ttk.Label(left, text=f"{self.tpl.name}", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        ttk.Label(left, text=f"Tape {tape_mm:.0f} mm  •  label {len_mm:.0f} mm", style="Hint.TLabel").pack(anchor="w")
+
+        pf = ttk.Frame(left)
+        pf.pack(fill="x", pady=(10, 2))
+        ttk.Label(pf, text="Printer:").pack(side="left")
+        pv = tk.StringVar(value=st.get("printer") if st.get("printer") in printers else printers[0])
+        pcb = ttk.Combobox(pf, textvariable=pv, values=printers, state="readonly", width=28)
+        pcb.pack(side="left", padx=4)
+
+        which = tk.StringVar(value="sel" if recs_sel and st.get("print_which") == "sel" else "all")
+        wf = ttk.LabelFrame(left, text="Labels to print", padding=6)
+        wf.pack(fill="x", **pad)
+        ttk.Radiobutton(wf, text=f"All labels ({len(recs_all)})", value="all", variable=which,
+                        command=lambda: redraw()).pack(anchor="w")
+        rb = ttk.Radiobutton(wf, text=f"Only the selected rows ({len(recs_sel)} labels)", value="sel",
+                             variable=which, command=lambda: redraw())
+        rb.pack(anchor="w")
+        if not recs_sel:
+            rb.state(["disabled"])
+
+        # cut options (defaults: last used for this printer, else the driver's own settings)
+        cf = ttk.LabelFrame(left, text="Cutting", padding=6)
+        cf.pack(fill="x", **pad)
+        cv = {"auto": tk.BooleanVar(), "every": tk.StringVar(value="1"), "half": tk.BooleanVar(),
+              "chain": tk.BooleanVar(), "trim": tk.BooleanVar()}
+        row1 = ttk.Frame(cf)
+        row1.pack(anchor="w")
+        cb_auto = ttk.Checkbutton(row1, text="Auto cut every", variable=cv["auto"], command=lambda: redraw())
+        cb_auto.pack(side="left")
+        sp_every = ttk.Spinbox(row1, from_=1, to=99, width=4, textvariable=cv["every"], command=lambda: redraw())
+        sp_every.pack(side="left", padx=4)
+        ttk.Label(row1, text="label(s)").pack(side="left")
+        cb_half = ttk.Checkbutton(cf, text="Half cut between labels (backing stays whole)", variable=cv["half"],
+                                  command=lambda: redraw())
+        cb_half.pack(anchor="w")
+        cb_chain = ttk.Checkbutton(cf, text="Chain printing (last label isn't fed/cut — saves tape)",
+                                   variable=cv["chain"], command=lambda: redraw())
+        cb_chain.pack(anchor="w")
+        cb_trim = ttk.Checkbutton(cf, text="Trim tape after data (feed + cut extra tape at end)",
+                                  variable=cv["trim"], command=lambda: redraw())
+        cb_trim.pack(anchor="w")
+        cut_note = ttk.Label(cf, text="", style="Hint.TLabel", wraplength=330, justify="left")
+        cut_note.pack(anchor="w", pady=(4, 0))
+        cbtns = ttk.Frame(cf)
+        cbtns.pack(anchor="w", pady=(4, 0))
+        teach_btn = ttk.Button(cbtns, text="Teach cut settings…", command=lambda: teach())
+        teach_btn.pack(side="left", padx=(0, 6))
+        ttk.Button(cbtns, text="Printer preferences…", command=lambda: prefs()).pack(side="left")
+        opt_widgets = {"auto": (cb_auto, sp_every), "half": (cb_half,), "chain": (cb_chain,), "trim": (cb_trim,)}
+        cv["every"].trace_add("write", lambda *a: redraw())
+        tape_warn = ttk.Label(left, text="", style="Err.TLabel", wraplength=340, justify="left")
+        tape_warn.pack(anchor="w")
+        state = {"supported": False, "profile": None, "tape_ok": True}
+
+        def load_cut_defaults(*_):
+            printer = pv.get()
+            try:
+                dm = driver_devmode(printer, saved_base(printer))
+                prof = load_cut_profile(printer, dm)
+                drv = read_cut_options(dm, prof) if prof else None
+            except Exception:  # noqa: BLE001
+                prof, drv = None, None
+            state["profile"], state["supported"] = prof, bool(prof)
+            last = st.get("cut", {}).get(printer)
+            c = last or drv or {"auto": True, "every": 1, "half": False, "chain": False, "trim": False}
+            has = set(prof["options"]) if prof else set()
+            for k in ("auto", "half", "chain", "trim"):
+                cv[k].set(bool(c.get(k)) and k in has)
+            cv["every"].set(str(c.get("every", 1)))
+            for k, ws in opt_widgets.items():
+                ok = k in has and not (k == "auto" and False)
+                for w in ws:
+                    w.state(["!disabled"] if ok else ["disabled"])
+            if prof and prof.get("every") is None:
+                sp_every.state(["disabled"])
+            # does this printer take this tape width at all?
+            form, problem = pick_paper_form(printer, r.tape_pt, r.paper_format)
+            state["tape_ok"] = not problem
+            tape_warn.config(text=("⚠ " + problem) if problem else "")
+            go_btn.state(["!disabled"] if not problem else ["disabled"])
+            driver = printer_info(printer)[0] or printer
+            if prof:
+                missing = [n for k, n in (("half", "half cut"), ("chain", "chain printing"), ("trim", "trim"))
+                           if k not in has]
+                cut_note.config(text=(
+                    f"Cut settings for {driver} ({'built in' if 'built in' in prof.get('source', '') else 'taught'}). "
+                    "They apply to this print only — your saved Windows printer settings aren't changed."
+                    + (f" This model has no {', '.join(missing)}." if missing else "")))
+                teach_btn.config(text="Re-teach cut settings…")
+            else:
+                is_brother = bool(re.search(r"brother|\bPT-|\bQL-|\bTD-", driver, re.I))
+                cut_note.config(text=(
+                    f"{driver}: cut settings not taught yet. Click Teach cut settings… once (about a minute) "
+                    "and they work from here — saved in printer_profiles\\ for everyone using this folder. "
+                    "Until then the printer's own settings are used (or Printer preferences…)."
+                    if is_brother else
+                    f"{driver} isn't a Brother label printer, so cutting is up to that printer."))
+                teach_btn.config(text="Teach cut settings…")
+                teach_btn.state(["!disabled"] if is_brother else ["disabled"])
+            redraw()
+
+        def teach():
+            """One-time per printer model: learn where its driver keeps each cut option by
+            opening the driver's own Printing Preferences and diffing what it saves."""
+            printer = pv.get()
+            hwnd = int(win.wm_frame(), 16)
+            steps = [
+                ("baseline", "Step 1 of 6", "In the printer window that opens, UNTICK every cut option you see "
+                 "(Auto Cut, Half Cut, Chain Printing, Trim tape after data, Special Tape), set "
+                 "'Auto Cut every … labels' to 1 if it is shown, then click OK."),
+                ("auto", "Step 2 of 6", "Tick ONLY 'Auto Cut' (leave the number at 1), then click OK."),
+                ("half", "Step 3 of 6", "Tick ONLY 'Half Cut', then click OK.\n(Cancel if this printer has no Half Cut.)"),
+                ("chain", "Step 4 of 6", "Tick ONLY 'Chain Printing', then click OK.\n(Cancel if it has no Chain Printing.)"),
+                ("trim", "Step 5 of 6", "Tick ONLY 'Trim tape after data', then click OK.\n(Cancel if it has no such option.)"),
+                ("every", "Step 6 of 6", "Tick 'Auto Cut' and set it to every 3 labels, then click OK.\n"
+                 "(Cancel if there is no 'every … labels' number.)"),
+            ]
+            if not messagebox.askokcancel(
+                    "Teach cut settings",
+                    f"This teaches the tool where '{printer_info(printer)[0] or printer}' keeps its cut settings.\n\n"
+                    "The printer's own settings window opens 6 times. Each time, change only what the next "
+                    "message says and click OK. Nothing is printed and your saved printer settings aren't changed.",
+                    parent=win):
+                return
+            caps, baseline = {}, None
+            for key, title, text in steps:
+                messagebox.showinfo(f"Teach cut settings — {title}", text, parent=win)
+                got = driver_preferences_dialog(printer, baseline if key != "baseline" else saved_base(printer), hwnd)
+                if key == "baseline":
+                    if not got:
+                        return
+                    baseline = got
+                    continue
+                if got and key != "every" and got == baseline:
+                    messagebox.showwarning("Teach cut settings", "Nothing changed in that step, so it was skipped.",
+                                           parent=win)
+                    got = None
+                caps[key] = got
+            every_cap = caps.pop("every", None)
+            prof = learn_cut_profile(printer, baseline, caps, every_cap)
+            if not prof["options"]:
+                messagebox.showerror("Teach cut settings", "No cut settings were detected, so nothing was saved.",
+                                     parent=win)
+                return
+            # sanity check: writing each learned option into the baseline must give what the driver saved
+            for k, cap in caps.items():
+                if cap and k in prof["options"]:
+                    test = bytearray(baseline)
+                    apply_cut_options(test, {kk: kk == k for kk in CUT_OPTIONS} | {"every": 1}, prof)
+                    pd, ex = _dm_layout(baseline)
+                    if bytes(test[pd:pd + ex]) != bytes(cap[pd:pd + ex]):
+                        prof["options"].pop(k, None)
+            try:
+                path = save_cut_profile(prof)
+            except OSError as ex:
+                messagebox.showerror("Teach cut settings", f"Couldn't save the profile:\n{ex}", parent=win)
+                return
+            found = ", ".join(n for k, n in (("auto", "auto cut"), ("half", "half cut"), ("chain", "chain printing"),
+                                             ("trim", "trim")) if k in prof["options"])
+            messagebox.showinfo("Teach cut settings",
+                                f"Learned: {found}" + (", every N labels" if prof.get("every") is not None else "")
+                                + f".\n\nSaved as {os.path.basename(path)} in printer_profiles\\.", parent=win)
+            cutd = st.get("cut", {}); cutd.pop(printer, None); st["cut"] = cutd
+            save_settings(cut=cutd)
+            load_cut_defaults()
+
+        def cut_now():
+            try:
+                every = max(1, min(99, int(cv["every"].get())))
+            except ValueError:
+                every = 1
+            return {"auto": cv["auto"].get(), "every": every, "half": cv["half"].get(),
+                    "chain": cv["chain"].get(), "trim": cv["trim"].get()}
+
+        def prefs():
+            printer = pv.get()
+            got = driver_preferences_dialog(printer, saved_base(printer), int(win.wm_frame(), 16))
+            if got:
+                allp = st.get("printer_devmode", {})
+                allp[printer] = base64.b64encode(got).decode()
+                st["printer_devmode"] = allp
+                save_settings(printer_devmode=allp)
+                prof = load_cut_profile(printer, got)
+                if prof:  # show what was picked there
+                    c = read_cut_options(got, prof)
+                    cutd = st.get("cut", {}); cutd[printer] = c; st["cut"] = cutd
+                    save_settings(cut=cutd)
+                load_cut_defaults()
+
+        ttk.Label(left, style="Hint.TLabel", justify="left", wraplength=340, text=(
+            f"Load {tape_mm:.0f} mm tape. Copies per label: {self.v['copies'].get()} (set in the main window).")).pack(
+            anchor="w", pady=(6, 2))
+        bar = ttk.Progressbar(left, mode="determinate")
+        bar.pack(fill="x", pady=(6, 2))
+        info = ttk.Label(left, text="")
+        info.pack(anchor="w")
+        bf = ttk.Frame(left)
+        bf.pack(side="bottom", fill="x", pady=(10, 0))
+        go_btn = ttk.Button(bf, text="Print", command=lambda: go())
+        go_btn.pack(side="right", padx=(4, 0))
+        ttk.Button(bf, text="Cancel", command=win.destroy).pack(side="right")
+
+        # ---- preview: the tape strip with cut / half-cut marks
+        tb = ttk.Frame(right)
+        tb.pack(fill="x")
+        prev_info = ttk.Label(tb, text="")
+        prev_info.pack(side="left")
+        zoom = tk.StringVar(value="Fit")
+        zc = ttk.Combobox(tb, textvariable=zoom, width=6, state="readonly", values=["Fit", "50%", "100%", "150%", "200%"])
+        zc.pack(side="right")
+        ttk.Label(tb, text="Zoom:").pack(side="right", padx=4)
+        zc.bind("<<ComboboxSelected>>", lambda e: redraw())
+        cfm = ttk.Frame(right)
+        cfm.pack(fill="both", expand=True, pady=(4, 0))
+        canvas = tk.Canvas(cfm, background=self.pal["canvas"], highlightthickness=0,
+                           yscrollincrement=15, xscrollincrement=15)
+        ys = ttk.Scrollbar(cfm, orient="vertical", command=canvas.yview)
+        xs = ttk.Scrollbar(cfm, orient="horizontal", command=canvas.xview)
+        canvas.configure(yscrollcommand=ys.set, xscrollcommand=xs.set)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        ys.grid(row=0, column=1, sticky="ns")
+        xs.grid(row=1, column=0, sticky="ew")
+        cfm.rowconfigure(0, weight=1)
+        cfm.columnconfigure(0, weight=1)
+        legend = ttk.Frame(right)
+        legend.pack(anchor="w", pady=(4, 0))
+        for color, dash, text in (("#e53935", None, "full cut ✂"), ("#fb8c00", (6, 3), "half cut"),
+                                  ("#9e9e9e", (2, 4), "no cut")):
+            sw = tk.Canvas(legend, width=30, height=12, highlightthickness=0, background=self.pal["bg"])
+            sw.create_line(2, 6, 28, 6, fill=color, width=3, dash=dash)
+            sw.pack(side="left")
+            tk.Label(legend, text=text, fg=color, bg=self.pal["bg"], font=("Segoe UI", 9, "bold")).pack(
+                side="left", padx=(2, 14))
+        LIMIT = 60
+
+        def redraw(*_):
+            canvas.delete("all")
+            recs = recs_all if which.get() == "all" else recs_sel
+            show = recs[:LIMIT]
+            c = cut_now()
+            along_x = r.landscape  # tape feeds along the label's length
+            vw, vh = max(200, canvas.winfo_width()), max(200, canvas.winfo_height())
+            if zoom.get() == "Fit":  # ~3 labels per row (long wraps) / one label per column height (tall labels)
+                if along_x:
+                    sc = min((vw - 70) / 3 / r.W, (vh * 0.28) / r.H)
+                else:
+                    sc = min((vh - 50) / r.H, (vw - 70) / 3 / r.W)
+                sc = max(0.4, min(sc, 6))
+            else:
+                sc = int(zoom.get().rstrip("%")) / 100 * 96 / 72
+            lw, lh = r.W * sc, r.H * sc
+            gap = 14
+            x = y = 20
+            mark = lambda x0, y0, x1, y1, color, dash: canvas.create_line(x0, y0, x1, y1, fill=color, width=2,
+                                                                          dash=dash)
+            for i, rec in enumerate(show):
+                # wrap the tape onto a new row/column when it reaches the edge of the view
+                if along_x and x > 20 and x + lw > vw - 20:
+                    x, y = 20, y + lh + gap + 22
+                elif not along_x and y > 20 and y + lh > vh - 10:
+                    x, y = x + lw + gap + 30, 20
+                r.draw(canvas, x, y, sc, rec, tag="p")
+                canvas.create_text((x + 3, y - 3) if along_x else (x - 4, y + 3),
+                                   anchor="sw" if along_x else "ne", text=f"#{i + 1}",
+                                   fill=self.pal["caption"], font=("Segoe UI", 8))
+                last = i == len(recs) - 1
+                if last:
+                    if c["chain"] and not c["trim"]:
+                        kind = "chain"
+                    else:
+                        kind = "full" if (c["auto"] or c["trim"]) else "none"
+                elif c["auto"] and (i + 1) % c["every"] == 0:
+                    kind = "full"
+                elif c["half"]:
+                    kind = "half"
+                else:
+                    kind = "none"
+                if along_x:
+                    cx = x + lw + gap / 2
+                    seg = (cx, y - 8, cx, y + lh + 8)
+                    x += lw + gap
+                else:
+                    cy = y + lh + gap / 2
+                    seg = (x - 8, cy, x + lw + 8, cy)
+                    y += lh + gap
+                if kind == "full":
+                    mark(*seg, "#e53935", None)
+                    canvas.create_text(seg[0] + (0 if along_x else -2), seg[1] - (2 if along_x else 0),
+                                       text="✂", fill="#e53935", anchor="s" if along_x else "e",
+                                       font=("Segoe UI Symbol", 10))
+                elif kind == "half":
+                    mark(*seg, "#fb8c00", (6, 3))
+                elif kind == "none":
+                    mark(*seg, "#9e9e9e", (2, 4))
+                else:  # chain: stays in the printer until the next job pushes it out
+                    canvas.create_text(seg[0] + (6 if along_x else 0), seg[1] + (lh / 2 + 8 if along_x else 4),
+                                       anchor="w" if along_x else "n", fill=self.pal["caption"],
+                                       font=("Segoe UI", 8, "italic"),
+                                       text="chain: last label stays in the\nprinter until the next print")
+            if len(recs) > LIMIT:
+                canvas.create_text(20, (y if not along_x else y + lh + 40), anchor="nw", fill=self.pal["caption"],
+                                   font=("Segoe UI", 9, "italic"),
+                                   text=f"… {len(recs) - LIMIT} more label(s) not shown in the preview")
+            fulls = sum(1 for i in range(len(recs)) if (c["auto"] and (i + 1) % c["every"] == 0 and i < len(recs) - 1))
+            pieces = fulls + (0 if (c["chain"] and not c["trim"]) else 1) if (c["auto"] or c["trim"] or not c["chain"]) else 1
+            prev_info.config(text=f"{len(recs)} label(s)  •  about {pieces} cut piece(s)"
+                                  if state["supported"] else f"{len(recs)} label(s)  •  cutting set by the printer")
+            bb = canvas.bbox("all")
+            if bb:
+                canvas.configure(scrollregion=(0, 0, bb[2] + 30, bb[3] + 30))
+
+        canvas.bind("<Configure>", lambda e: redraw() if zoom.get() == "Fit" else None)
+        pcb.bind("<<ComboboxSelected>>", load_cut_defaults)
+
+        def go():
+            recs = recs_all if which.get() == "all" else recs_sel
+            printer = pv.get()
+            c = cut_now()
+            if not messagebox.askyesno("Print labels", f"Print {len(recs)} label(s) on '{printer}'?", parent=win):
+                return
+            save_settings(printer=printer, print_which=which.get())
+            if state["supported"]:
+                cutd = st.get("cut", {}); cutd[printer] = c; st["cut"] = cutd
+                save_settings(cut=cutd)
+            bar.configure(maximum=len(recs), value=0)
+            go_btn.state(["disabled"])
+
+            def step(i, total):
+                bar.configure(value=i)
+                info.config(text=f"Sending label {i} of {total}…")
+                win.update()
+
+            doc = self.v["base_name"].get() or "Labels"
+            try:
+                done = GdiLabelPrinter(r).print_records(printer, recs, doc_name=doc, progress=step,
+                                                        cut=c if state["supported"] else None,
+                                                        base=saved_base(printer))
+            except Exception as ex:  # noqa: BLE001
+                go_btn.state(["!disabled"])
+                messagebox.showerror("Print", f"Printing failed:\n{ex}", parent=win)
+                return
+            win.destroy()
+            self.say(f"Sent {done} label(s) to {printer}.")
+            self.after(4000, lambda: self._check_print_job(printer, doc, tape_mm))
+
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.grab_set()
+        load_cut_defaults()
+        win.after(60, redraw)
+        win.after(30, go_btn.focus_force)
+
+    def _check_print_job(self, printer, doc, tape_mm):
+        """A few seconds after sending: if the job is stuck in error (most often the wrong
+        tape width is loaded), say so instead of leaving it paused in the queue."""
+        import subprocess
+        try:
+            ps = ("Get-PrintJob -PrinterName '{0}' | Where-Object {{ $_.DocumentName -eq '{1}' }} | "
+                  "ForEach-Object {{ $_.JobStatus.ToString() }}").format(printer.replace("'", "''"), doc.replace("'", "''"))
+            out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True,
+                                 timeout=15, creationflags=0x08000000).stdout  # CREATE_NO_WINDOW
+        except (OSError, subprocess.SubprocessError):
+            return
+        if "Error" in out or "Paused" in out:
+            self.say(f"The printer reported a problem — check it has {tape_mm:.0f} mm tape loaded.", ok=False)
+            messagebox.showwarning(
+                "Printer problem",
+                f"'{printer}' paused the job with an error.\n\n"
+                f"Most often the tape loaded is not the {tape_mm:.0f} mm tape these labels need, or the "
+                "cover is open / tape has run out.\n\nFix it, then click Resume in the Brother status "
+                "window (or Cancel there and print again).")
+
+    def save_labels_as(self):
+        """Pick the file name and folder for the label file yourself."""
+        if not self.tpl:
+            return
+        if not self.rows():
+            messagebox.showwarning("Nothing to do", "Add at least one row.")
+            return
+        base = re.sub(r'[\\/:*?"<>|]+', "_", self.v["base_name"].get().strip()) or "Labels"
+        one = self.rack_pick.get()
+        if one != "All racks" and one not in base:
+            base = f"{base}_{one}"
+        path = filedialog.asksaveasfilename(
+            title="Save labels as", defaultextension=".lbx", initialdir=self.v["out_dir"].get(),
+            initialfile=base + ".lbx", filetypes=[("P-touch label", "*.lbx")])
+        if not path:
+            return  # the dialog already asked about replacing an existing file
+        out_dir, fname = os.path.split(os.path.normpath(path))
+        self._write_labels(out_dir, os.path.splitext(fname)[0])
+
+    def _write_labels(self, out_dir, base):
+        try:
+            recs = self.records()
+            lbx, _ = write_outputs(recs, self.tpl, out_dir, base)
+        except PermissionError:
+            messagebox.showerror("File in use", "Close the _DATABASE_ .csv / .lbx in Excel or P-touch Editor and try again.")
+            return
+        except Exception as ex:  # noqa: BLE001
+            messagebox.showerror("Error", str(ex))
+            return
+        self.last_lbx = lbx
+        self._saved_as = (getattr(self, "_saved_as", []) + [lbx])[-10:]
+        self.say(f"Created {len(recs)} labels -> {os.path.basename(lbx)}   (in P-touch Print, choose Database > All Records)")
+
+    def open_last(self):
+        """Open the label just made; if none yet this session, the newest in the Save-to folder."""
+        path = self.last_lbx if self.last_lbx and os.path.exists(self.last_lbx) else None
+        if not path:
+            recent = self._recent_labels(1)
+            path = recent[0] if recent else None
+        if not path:
+            self.say("No label file yet — Generate first, or use ▾ > Browse.", ok=False)
+            return
+        self.open_label(path)
+
+    def _recent_labels(self, n=15):
+        dirs = [self.v["out_dir"].get(), LABELS_DIR] + [os.path.dirname(f) for f in getattr(self, "_saved_as", [])]
+        folders = {os.path.normcase(os.path.abspath(d)): d for d in dirs if d}
+        files = []
+        for d in folders.values():
+            try:
+                files += [os.path.join(d, f) for f in os.listdir(d) if f.lower().endswith(".lbx")]
+            except OSError:
+                pass
+        files = list({os.path.normcase(f): f for f in files}.values())
+        return sorted(files, key=lambda f: os.path.getmtime(f), reverse=True)[:n]
+
+    def open_label(self, path):
+        """Open a .lbx with the chosen P-touch Editor (or the Windows default)."""
+        import subprocess
+        exe = load_settings().get("editor", "")
+        try:
+            if exe and os.path.exists(exe):
+                subprocess.Popen([exe, path])
+            else:
+                os.startfile(path)
+        except OSError as ex:
+            messagebox.showerror("Open in P-touch", f"Could not open {os.path.basename(path)}:\n{ex}")
+            return
+        n = self._label_count(path)
+        self.say(f"Opened {os.path.basename(path)}"
+                 + (f" in {os.path.basename(os.path.dirname(exe))}" if exe and os.path.exists(exe) else "")
+                 + (f"  —  in P-touch's Print window pick Database > All Records ({n})" if n else ""))
+        if n and n > 1 and not load_settings().get("hide_print_tip"):
+            self._print_tip(n)
+
+    @staticmethod
+    def _label_count(lbx_path):
+        """Records in the label's _DATABASE_ csv (= labels that All Records prints)."""
+        try:
+            with zipfile.ZipFile(lbx_path) as z:
+                x = z.read("label.xml").decode("utf-8", "replace")
+            m = re.search(r'databasePath="([^"]*)"', x)
+            db = m.group(1).replace("&amp;", "&").replace("&quot;", '"') if m else ""
+            if not db.lower().endswith(".csv") or not os.path.exists(db):
+                return 0
+            with open(db, encoding="utf-8-sig", newline="") as f:
+                return max(0, sum(1 for _ in csv.reader(f)) - 1)
+        except (OSError, zipfile.BadZipFile, KeyError):
+            return 0
+
+    def _print_tip(self, n):
+        """P-touch's Print window starts on 'Current Record' (1 label) every time."""
+        win = self._toplevel()
+        win.title("Printing all labels")
+        win.resizable(False, False)
+        ttk.Label(win, justify="left", text=(
+            f"This file has {n} labels.\n\n"
+            "In P-touch Editor, click Print. Under Database, choose\n"
+            f"   ●  All Records: {n}\n"
+            "before clicking Print.\n\n"
+            "P-touch starts on 'Current Record' every time, which prints only 1 label."
+        )).pack(padx=16, pady=(14, 8), anchor="w")
+        hide = tk.BooleanVar(value=False)
+        ttk.Checkbutton(win, text="Don't show this again", variable=hide).pack(padx=16, anchor="w")
+
+        def ok(*_):
+            if hide.get():
+                save_settings(hide_print_tip=True)
+            win.destroy()
+
+        ttk.Button(win, text="OK", command=ok).pack(pady=12)
+        win.bind("<Return>", ok)
+        win.bind("<Escape>", ok)
+        win.after(30, win.focus_force)
+
+    def _post_open_menu(self):
+        p = self.pal
+        m = tk.Menu(self, tearoff=0, background=p["field"], foreground=p["fg"],
+                    activebackground=p["select"], activeforeground=p["selectfg"])
+        recent = self._recent_labels()
+        if recent:
+            m.add_command(label="Recent label files (newest first):", state="disabled")
+            for f in recent:
+                stamp = __import__("time").strftime("%b %d %H:%M", __import__("time").localtime(os.path.getmtime(f)))
+                m.add_command(label=f"   {os.path.basename(f)}    {stamp}", command=lambda f=f: self.open_label(f))
+        else:
+            m.add_command(label="No label files in the Save-to folder yet", state="disabled")
+        m.add_separator()
+        m.add_command(label="Browse for a label file…", command=self._browse_label)
+        m.add_separator()
+        cur = load_settings().get("editor", "")
+        sel = tk.StringVar(value=cur if cur and os.path.exists(cur) else "")
+        self._editor_choice = sel  # keep a reference while the menu is open
+        m.add_command(label="Open with:", state="disabled")
+        m.add_radiobutton(label="   Windows default (.lbx file association)", variable=sel, value="",
+                          command=lambda: self._set_editor(""))
+        known = find_ptouch_editors()
+        for label, exe in known:
+            m.add_radiobutton(label=f"   {label}", variable=sel, value=exe, command=lambda e=exe: self._set_editor(e))
+        if cur and os.path.exists(cur) and os.path.normcase(cur) not in {os.path.normcase(e) for _, e in known}:
+            m.add_radiobutton(label=f"   {os.path.basename(cur)}", variable=sel, value=cur,
+                              command=lambda: self._set_editor(cur))
+        m.add_command(label="   Choose another program…", command=self._choose_editor)
+        b = self.open_menu_btn
+        m.tk_popup(b.winfo_rootx(), b.winfo_rooty() - 4 - m.winfo_reqheight())
+
+    def _browse_label(self):
+        path = filedialog.askopenfilename(title="Open label file", initialdir=self.v["out_dir"].get(),
+                                          filetypes=[("P-touch label", "*.lbx"), ("All files", "*.*")])
+        if path:
+            self.open_label(os.path.normpath(path))
+
+    def _set_editor(self, exe):
+        save_settings(editor=exe)
+        self.say("Labels will open with " + (os.path.basename(os.path.dirname(exe)) if exe else "the Windows default program") + ".")
+
+    def _choose_editor(self):
+        path = filedialog.askopenfilename(title="Choose the P-touch Editor program",
+                                          initialdir=r"C:\Program Files (x86)\Brother",
+                                          filetypes=[("Programs", "*.exe")])
+        if path:
+            self._set_editor(os.path.normpath(path))
+
+    def pick_outdir(self):
+        p = filedialog.askdirectory(initialdir=self.v["out_dir"].get())
+        if p:
+            self.v["out_dir"].set(os.path.normpath(p))
+
+    # ---------------------------------------------------------- presets
+    def refresh_presets(self):
+        os.makedirs(PRESET_DIR, exist_ok=True)
+        self._preset_meta = {}
+        for f in os.listdir(PRESET_DIR):
+            if f.lower().endswith(".json"):
+                try:
+                    with open(os.path.join(PRESET_DIR, f), encoding="utf-8") as fh:
+                        d = json.load(fh)
+                    self._preset_meta[f[:-5]] = (d.get("template", "cat6wrap"), bool(d.get("sections")),
+                                                 bool(d.get("basic")))
+                except (OSError, ValueError):
+                    self._preset_meta[f[:-5]] = ("", False, False)
+        self._order_presets()
+
+    def _order_presets(self):
+        """Presets for the current template first, the rest after."""
+        meta = getattr(self, "_preset_meta", {})
+        t = self.tpl.name if self.tpl else ""
+        first = lambda n: (not meta[n][2], n.lower())  # basic presets first, then A-Z
+        mine = sorted((n for n, m in meta.items() if m[0] == t), key=first)
+        rest = sorted((n for n, m in meta.items() if m[0] != t), key=lambda n: n.lower())
+        self.preset_cb["values"] = mine + rest
+        return mine
+
+    def _ensure_basic_preset(self):
+        """A template with no presets (e.g. one just added) gets a 'Basic - <name>'
+        preset with one empty row, so every template has a starting point."""
+        if not self.tpl or not self.tpl.fields:
+            return
+        if any(m[0] == self.tpl.name for m in getattr(self, "_preset_meta", {}).values()):
+            return
+        name = f"Basic - {self.tpl.name}"
+        data = {"template": self.tpl.name, "basic": True,
+                "settings": {"racks": "", "rack_prefix": "R", "copies": "1", "order": "rack",
+                             "base_name": f"{self.tpl.name}_basic"},
+                "rows": [{f: "" for f in self.tpl.fields}]}
+        try:
+            with open(os.path.join(PRESET_DIR, name + ".json"), "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=1)
+        except OSError:
+            return
+        self.refresh_presets()
+
+    def auto_preset(self, startup=False):
+        """Pick the preset that belongs to the selected template (the one used
+        last for it, else the first). At startup only plain presets auto-load."""
+        self._ensure_basic_preset()
+        mine = self._order_presets()
+        if not mine:
+            self.preset_var.set("")
+            return
+        last = load_settings().get("last_preset", {}).get(self.tpl.name)
+        plain = [n for n in mine if not self._preset_meta[n][1]]
+        name = last if last in mine else (plain[0] if plain else mine[0])
+        self.preset_var.set(name)
+        if startup and self._preset_meta.get(name, ("", False))[1]:
+            self.say(f"Preset '{name}' selected — pick it from the list to choose sections.")
+            return
+        self.load_preset()
+
+    def load_preset(self):
+        name = self.preset_var.get()
+        if not name:
+            return
+        try:
+            with open(os.path.join(PRESET_DIR, name + ".json"), encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError) as ex:
+            messagebox.showerror("Preset", f"Could not load preset:\n{ex}")
+            return
+        tname = data.get("template", "cat6wrap")
+        if tname + ".lbx" not in list_templates():
+            messagebox.showerror("Preset", f"This preset uses template '{tname}.lbx', "
+                                           f"which is not in the template folder.")
+            return
+        self._push()
+        self.tpl_var.set(tname)
+        self.load_template(tname, keep_rows=False)
+        self._order_presets()
+        last = load_settings().get("last_preset", {})
+        last[tname] = name
+        save_settings(last_preset=last)
+        for k, var in self.v.items():
+            if k in data.get("settings", {}) and k != "out_dir":
+                var.set(data["settings"][k])
+        if data.get("sections"):
+            secs = self.pick_sections(data["sections"], name)
+            if not secs:
+                self.set_rows([])
+                self.say(f"Preset '{name}': no section picked.", ok=False)
+                return
+            rows = [r for s in secs for r in s["rows"]]
+            self.set_rows(rows)
+            base = secs[0]["name"] if len(secs) == 1 else f"{secs[0]['name']} +{len(secs) - 1}"
+            self.v["base_name"].set(re.sub(r'[\\/:*?"<>|\[\],]+', "_", f"{self.tpl.name}_{base}")[:80])
+            self.say(f"Loaded {len(rows)} row(s) from {len(secs)} section(s) of '{name}'.")
+        else:
+            self.set_rows(data.get("rows", []))
+            self.say(f"Loaded preset '{name}'.")
+
+    def save_preset(self):
+        if not self.tpl:
+            return
+        rows = self.rows()
+        if not rows:
+            messagebox.showwarning("Save preset", "The table is empty — add some rows first.")
+            return
+        win = self._toplevel()
+        win.title("Save preset")
+        win.resizable(False, False)
+        ttk.Label(win, text=f"Save the {len(rows)} row(s) and batch settings as a preset for '{self.tpl.name}'.").pack(
+            padx=12, pady=(12, 6), anchor="w")
+        ttk.Label(win, text="Preset name:").pack(padx=12, anchor="w")
+        cur = self.preset_var.get()
+        is_basic = getattr(self, "_preset_meta", {}).get(cur, ("", False, False))[2]
+        var = tk.StringVar(value=(self.v["base_name"].get() if (not cur or is_basic) else cur))
+        ent = ttk.Entry(win, textvariable=var, width=46)
+        ent.pack(padx=12, fill="x")
+        ttk.Label(win, text=f"Saved in: {PRESET_DIR}", style="Hint.TLabel").pack(padx=12, pady=(4, 0), anchor="w")
+
+        def ok(*_):
+            name = re.sub(r'[\\/:*?"<>|]+', "_", var.get().strip())
+            if not name:
+                ent.focus_set()
+                return
+            path = os.path.join(PRESET_DIR, name + ".json")
+            if os.path.exists(path):
+                extra = "\n\nThis is a Basic starter preset." if self._preset_meta.get(name, ("", False, False))[2] else ""
+                if not messagebox.askyesno("Replace preset?", f"A preset called '{name}' already exists.{extra}\n\n"
+                                                              f"Replace it with the current table?", parent=win):
+                    ent.focus_set()
+                    return
+            data = {"template": self.tpl.name,
+                    "settings": {k: v.get() for k, v in self.v.items() if k != "out_dir"},
+                    "rows": self.rows()}
+            try:
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(data, f, indent=2)
+            except OSError as ex:
+                messagebox.showerror("Save preset", f"Could not save the preset:\n{ex}", parent=win)
+                return
+            win.destroy()
+            self.refresh_presets()
+            self.preset_var.set(name)
+            last = load_settings().get("last_preset", {})
+            last[self.tpl.name] = name  # so it comes back next time you pick this template
+            save_settings(last_preset=last)
+            self.say(f"Saved preset '{name}' ({len(data['rows'])} rows) → presets\\{name}.json")
+
+        bf = ttk.Frame(win)
+        bf.pack(fill="x", padx=12, pady=12)
+        ttk.Button(bf, text="Save", command=ok).pack(side="right", padx=(4, 0))
+        ttk.Button(bf, text="Cancel", command=win.destroy).pack(side="right")
+        win.bind("<Return>", ok)
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.grab_set()
+        win.after(30, lambda: (ent.focus_force(), ent.select_range(0, "end"), ent.icursor("end")))
+
+    def delete_preset(self):
+        name = self.preset_var.get()
+        if name and messagebox.askyesno("Delete preset", f"Delete preset '{name}'?"):
+            try:
+                os.remove(os.path.join(PRESET_DIR, name + ".json"))
+            except OSError:
+                pass
+            self.preset_var.set("")
+            self.refresh_presets()
+
+
+# ------------------------------------------------------------- headless ----
+def run_batch(preset_name):
+    """'Cable Wrap Tool.exe --batch "<preset>"' -> generates into Labels\\."""
+    with open(os.path.join(PRESET_DIR, preset_name + ".json"), encoding="utf-8") as f:
+        data = json.load(f)
+    tpl = Template(os.path.join(TEMPLATE_DIR, data.get("template", "cat6wrap") + ".lbx"))
+    s = data["settings"]
+    base = re.sub(r'[\\/:*?"<>|]+', "_", s.get("base_name", "").strip()) or "Labels"
+    rows = data.get("rows") or [r for sec in data.get("sections", []) for r in sec["rows"]]
+    recs = build_records(tpl.fields, rows, s.get("racks", ""), s.get("rack_prefix", "R"),
+                         s.get("copies", 1), s.get("order", "rack"))
+    lbx, _ = write_outputs(recs, tpl, LABELS_DIR, base)
+    with open(os.path.join(LABELS_DIR, "batch_log.txt"), "a", encoding="utf-8") as f:
+        f.write(f"{preset_name}: {len(recs)} labels -> {lbx}\n")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--batch":
+        run_batch(sys.argv[2])
+        sys.exit(0)
+    if openpyxl is None:
+        tk.Tk().withdraw()
+        messagebox.showerror("Missing package", "openpyxl is required.\nRun:  pip install openpyxl")
+        sys.exit(1)
+    App().mainloop()

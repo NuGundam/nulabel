@@ -1,0 +1,33 @@
+{
+ "template": "cat6wrap",
+ "basic": true,
+ "settings": {
+  "rack_prefix": "R",
+  "order": "rack",
+  "racks": "01",
+  "copies": "2",
+  "base_name": "cat6wrap_basic"
+ },
+ "rows": [
+  {
+   "PORT": "{rack}.SW1.1",
+   "Device": "{rack}.KVM.U01",
+   "Note": "SUT 1 KVM"
+  },
+  {
+   "PORT": "{rack}.SW1.2",
+   "Device": "{rack}.NUC.U01",
+   "Note": "SUT 1 NUC"
+  },
+  {
+   "PORT": "{rack}.SW1.3",
+   "Device": "{rack}.BMC.U01",
+   "Note": "SUT 1 BMC"
+  },
+  {
+   "PORT": "{rack}.SW1.4",
+   "Device": "{rack}.ETH.U01",
+   "Note": "SUT 1 ETH"
+  }
+ ]
+}
