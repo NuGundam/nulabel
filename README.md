@@ -4,6 +4,16 @@ A Windows desktop tool for making batches of Brother P-touch labels — cable wr
 switch-port flags, PDU outlet labels and number labels — from simple tables, and
 printing them straight to the label printer.
 
+![Main window: label table on the left, live label preview on the right](docs/screenshot-main.png)
+
+*Rows use `{rack}` placeholders, so one table makes labels for every rack. `{rack+1}` names
+the next rack for a switch shared between two racks (row SW1.46 → R02.PM.01).*
+
+![Print window: printer, cut options and a preview of the tape with cut marks](docs/screenshot-print.png)
+
+*Printing straight to a Brother PT printer: auto cut every 4 labels with half cuts in
+between, previewed as the tape comes out.*
+
 ## Download and run
 
 Download **`CableWrapTool.zip`** from the latest [Release](../../releases), extract the
