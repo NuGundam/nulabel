@@ -1,11 +1,11 @@
-CABLE WRAP & LABEL BATCH TOOL
-=============================
+NULABEL - P-TOUCH LABEL BATCHES
+===============================
 Makes Brother P-touch label batches from any database-linked .lbx template.
 Nothing to install: copy this whole folder anywhere and double-click
-"Cable Wrap Tool.exe". You only need P-touch Editor to print.
+"nulabel.exe". You only need P-touch Editor to print.
 
 Folder contents
-  Cable Wrap Tool.exe   the program
+  nulabel.exe   the program
   template\             label layouts. Every .lbx in here shows in the Template list
                         (cat6wrap, qsfp_switch_flag, PX3-5905V TopFeed, num)
   presets\              saved batches (.json), shared with whoever copies the folder
@@ -127,10 +127,10 @@ Notes
   - Close the _DATABASE_ .csv in Excel before generating again under the same name.
   - Windows may show a SmartScreen warning the first time, because the .exe
     is not signed. Click "More info" then "Run anyway".
-  - Command line: "Cable Wrap Tool.exe" --batch "<preset name>"
+  - Command line: "nulabel.exe" --batch "<preset name>"
     generates a preset into Labels\ without opening the window.
 
-Rebuilding the .exe after changing source\cable_wrap_tool.pyw
+Rebuilding the .exe after changing source\nulabel.pyw
   pip install pyinstaller openpyxl
-  pyinstaller --onefile --windowed --name "Cable Wrap Tool" source\cable_wrap_tool.pyw
-  then copy dist\Cable Wrap Tool.exe into this folder.
+  pyinstaller --onefile --windowed --name nulabel --icon source\nulabel.ico --add-data "source\nulabel.ico;." source\nulabel.pyw
+  then copy dist\nulabel.exe into this folder.

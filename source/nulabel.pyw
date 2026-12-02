@@ -1,6 +1,6 @@
 """
-Cable Wrap & Label Batch Tool
------------------------------
+nulabel - Brother P-touch label batches (cable wraps, flags, PDU outlet labels)
+-------------------------------------------------------------------------------
 Builds Brother P-touch label batches for ANY .lbx template that is linked to a
 database (P-touch Editor: File > Database > Connect).  The tool reads the
 template's merge fields and shows one column per field.  Each row in the table
@@ -1006,7 +1006,7 @@ class GdiLabelPrinter:
     def __init__(self, renderer):
         self.r = renderer
 
-    def print_records(self, printer, records, doc_name="Cable Wrap Tool labels", output_file=None, progress=None,
+    def print_records(self, printer, records, doc_name="nulabel labels", output_file=None, progress=None,
                       cut=None, base=None):
         r = self.r
         dm = _devmode(printer, r.paper_format, r.tape_pt, r.length_pt, r.landscape, cut=cut, base=base)
@@ -1257,7 +1257,8 @@ def find_ptouch_editors():
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Cable Wrap & Label Batch Tool")
+        self.title("nulabel")
+        self._set_icon()
         self.minsize(720, 520)
         self._restore_window()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -2330,6 +2331,17 @@ class App(tk.Tk):
         self._recs = recs
         self._schedule_render()
 
+    def _set_icon(self):
+        """nulabel.ico for this window and every dialog (bundled inside the .exe)."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        for d in (getattr(sys, "_MEIPASS", None), here, HERE, os.path.join(HERE, "source")):
+            if d and os.path.exists(os.path.join(d, "nulabel.ico")):
+                try:
+                    self.iconbitmap(default=os.path.join(d, "nulabel.ico"))
+                except tk.TclError:
+                    pass
+                return
+
     DEFAULT_SPLIT = 0.6  # table : preview = 60 : 40
 
     def _restore_window(self):
@@ -3286,7 +3298,7 @@ class App(tk.Tk):
 
 # ------------------------------------------------------------- headless ----
 def run_batch(preset_name):
-    """'Cable Wrap Tool.exe --batch "<preset>"' -> generates into Labels\\."""
+    """'nulabel.exe --batch "<preset>"' -> generates into Labels\\."""
     with open(os.path.join(PRESET_DIR, preset_name + ".json"), encoding="utf-8") as f:
         data = json.load(f)
     tpl = Template(os.path.join(TEMPLATE_DIR, data.get("template", "cat6wrap") + ".lbx"))
