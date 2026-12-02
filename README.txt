@@ -46,6 +46,17 @@ How to use
          keep the port and only change the rack). Rows with {rack} become
          fixed racks from the start rack you choose (R01, R02, R03 ...).
      Undo / Redo (Ctrl+Z / Ctrl+Y) cover every change to the table.
+     Selecting rows: tick the box at the left of a row (the box in the
+       header, or "Select all", ticks every row shown). Hotkeys:
+         Click / Ctrl+click   one row / add or remove a row
+         Shift+click          a range (also on the boxes)
+         Alt+click a cell     every row with the same value, e.g. all
+                              "SUT 2" in Note (Ctrl+Alt+click adds them)
+         Ctrl+A / Esc         select all / none
+         Space / Shift+Space  tick the current row / tick up to it
+         Shift+Up/Down        extend; Ctrl+Shift+Home/End to top/bottom
+       Delete, Duplicate, Iterate, Fill column and "Print only the selected
+       rows" use the ticked rows.
      Table colours: alternating stripes and grid lines for easy reading;
      rows whose devices are all NOT USE / spare / empty are grey italic;
      a switch port used twice is shown in bold orange so duplicates stand out.

@@ -42,7 +42,8 @@ else:
     HERE = os.path.dirname(os.path.abspath(__file__))
     if os.path.basename(HERE).lower() == "source":
         HERE = os.path.dirname(HERE)
-VERSION = "1.2.2"  # shown in the window title; keep source/version_info.txt in step
+VERSION = "1.3.0"  # shown in the window title; keep source/version_info.txt in step
+BOX_OFF, BOX_ON, BOX_SOME = "☐", "☑", "▣"   # table tick boxes
 PRESET_DIR = os.path.join(HERE, "presets")
 LABELS_DIR = os.path.join(HERE, "Labels")
 TEMPLATE_DIR = os.path.join(HERE, "template")
@@ -384,6 +385,9 @@ class TableGrid:
         n = 0
         # column lines
         total = sum(int(t.column(c, "width")) for c in cols)
+        if "tree" in str(t.cget("show")):          # tick-box column on the left
+            cols = ["#0"] + cols
+            total += int(t.column("#0", "width"))
         x0 = -int(round(t.xview()[0] * total)) if total else 0
         x = x0
         bottom = head + rowh * len(vis) if vis else head
@@ -1520,7 +1524,7 @@ class App(tk.Tk):
         self.body = body
         body.pack(fill="both", expand=True, padx=8, pady=4)
 
-        left = ttk.LabelFrame(body, text="Labels — one row per label (double-click a cell to edit)", padding=6)
+        left = ttk.LabelFrame(body, text="Labels — one row per label (double-click a cell to edit, tick ☐ to select)", padding=6)
         body.add(left, weight=3)
         sf = ttk.Frame(left)
         sf.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
@@ -1533,6 +1537,12 @@ class App(tk.Tk):
         ttk.Button(sf, text="✕", width=3, command=lambda: self.filter_var.set("")).pack(side="left")
         self.filter_info = ttk.Label(sf, text="", style="Hint.TLabel")
         self.filter_info.pack(side="left", padx=6)
+        self.sel_info = ttk.Label(sf, text="", style="Hint.TLabel")
+        self.sel_info.pack(side="right", padx=(6, 0))
+        self.all_var = tk.BooleanVar(value=False)
+        self.all_chk = ttk.Checkbutton(sf, text="Select all", variable=self.all_var,
+                                       command=lambda: self.select_all() if self.all_var.get() else self.select_none())
+        self.all_chk.pack(side="right", padx=(10, 0))
         self._order = None        # full row order while a filter hides rows
         self._filter_job = None
         self._sort = None
@@ -1549,6 +1559,19 @@ class App(tk.Tk):
         self.tree.bind("<Delete>", lambda e: self.del_rows())
         self.tree.bind("<Control-v>", lambda e: self.paste_rows())
         self.tree.bind("<Control-d>", lambda e: self.dup_rows())
+        # tick-box column (#0): a ticked row is a selected row
+        self.tree.configure(show=("tree", "headings"))
+        self.tree.column("#0", width=34, minwidth=34, stretch=False, anchor="center")
+        self.tree.heading("#0", text=BOX_OFF, anchor="center", command=self.toggle_all)
+        self._anchor = None
+        self.tree.bind("<Button-1>", self._tree_click, add="+")
+        self.tree.bind("<Control-a>", lambda e: self.select_all())
+        self.tree.bind("<Control-A>", lambda e: self.select_none())      # Ctrl+Shift+A
+        self.tree.bind("<Escape>", lambda e: self.select_none())
+        self.tree.bind("<space>", lambda e: self._key_toggle(False))
+        self.tree.bind("<Shift-space>", lambda e: self._key_toggle(True))
+        self.tree.bind("<Control-Shift-Home>", lambda e: self._select_to_edge(0))
+        self.tree.bind("<Control-Shift-End>", lambda e: self._select_to_edge(-1))
         left.rowconfigure(1, weight=1)
         left.columnconfigure(0, weight=1)
         self.empty_hint = ttk.Label(self.tree, style="Hint.TLabel", justify="center",
@@ -1609,7 +1632,7 @@ class App(tk.Tk):
         self.cv.bind("<Configure>", lambda e: self._schedule_render())
         self.bind("<Map>", lambda e: self.after(80, self._fix_sash) if e.widget is self else None, add="+")
         self.cv.bind("<Button-1>", self._label_clicked)
-        self.tree.bind("<<TreeviewSelect>>", lambda e: self._highlight_selected())
+        self.tree.bind("<<TreeviewSelect>>", lambda e: (self._sync_checks(), self._highlight_selected()))
         self._render_job = None
         self._label_boxes = []   # (x0, y0, x1, y1, rec_index, row_index)
 
@@ -2122,8 +2145,113 @@ class App(tk.Tk):
 
         ttk.Button(win, text="Fill", command=ok).grid(row=5, column=0, columnspan=2, pady=8)
 
+    # ---------------------------------------------------------- tick boxes / selection
+    def _sync_checks(self):
+        """Show ☑ on selected rows, ☐ on the rest, and the header / Select all state."""
+        if not hasattr(self, "sel_info"):
+            return
+        sel = set(self.tree.selection())
+        kids = self.tree.get_children()
+        for iid in kids:
+            want = BOX_ON if iid in sel else BOX_OFF
+            if self.tree.item(iid, "text") != want:
+                self.tree.item(iid, text=want)
+        n_vis = sum(1 for i in kids if i in sel)
+        full = bool(kids) and n_vis == len(kids)
+        self.tree.heading("#0", text=BOX_ON if full else (BOX_SOME if n_vis else BOX_OFF))
+        self.all_var.set(full)
+        self.sel_info.config(text=f"{len(sel)} selected" if sel else "")
+
+    def select_all(self):
+        kids = self.tree.get_children()
+        self.tree.selection_set(kids)
+        if kids:
+            self._anchor = kids[0]
+        return "break"
+
+    def select_none(self):
+        self.tree.selection_set(())
+        return "break"
+
+    def toggle_all(self):
+        kids = self.tree.get_children()
+        sel = set(self.tree.selection())
+        if kids and all(i in sel for i in kids):
+            self.select_none()
+        else:
+            self.select_all()
+
+    def _select_range(self, iid, add=True):
+        """Select from the anchor row to iid (Shift). add=False replaces the selection."""
+        kids = list(self.tree.get_children())
+        if self._anchor not in kids:
+            self._anchor = iid
+        a, b = sorted((kids.index(self._anchor), kids.index(iid)))
+        if add:
+            self.tree.selection_add(kids[a:b + 1])
+        else:
+            self.tree.selection_set(kids[a:b + 1])
+
+    def _tree_click(self, e):
+        region = self.tree.identify_region(e.x, e.y)
+        iid = self.tree.identify_row(e.y)
+        if region not in ("tree", "cell") or not iid:
+            return None
+        shift, alt = e.state & 0x1, e.state & 0x20000
+        col = self.tree.identify_column(e.x)
+        if alt and col != "#0":
+            # Alt+click: select every row with the same value in this column (e.g. all "SUT 2")
+            ci = int(col[1:]) - 1
+            val = str(self.tree.item(iid, "values")[ci]) if ci < len(self.tree.item(iid, "values")) else ""
+            same = [k for k in self.tree.get_children()
+                    if ci < len(self.tree.item(k, "values")) and str(self.tree.item(k, "values")[ci]) == val]
+            if e.state & 0x4:   # Ctrl+Alt: add to what's selected
+                self.tree.selection_add(same)
+            else:
+                self.tree.selection_set(same)
+            self.tree.focus(iid)
+            self.say(f"Selected {len(same)} row(s) where {self.cols[ci]} = '{val}'.")
+            return "break"
+        if col == "#0":
+            if shift:
+                self._select_range(iid)
+            else:
+                self.tree.selection_toggle(iid)
+                self._anchor = iid
+            self.tree.focus(iid)
+            self.tree.focus_set()
+            return "break"
+        if not shift:
+            self._anchor = iid
+        return None     # normal click / Ctrl+click / Shift+click: Treeview handles it
+
+    def _key_toggle(self, shift):
+        iid = self.tree.focus()
+        if not iid or iid not in self.tree.get_children():
+            return "break"
+        if shift:
+            self._select_range(iid)
+        else:
+            self.tree.selection_toggle(iid)
+            self._anchor = iid
+        return "break"
+
+    def _select_to_edge(self, edge):
+        kids = self.tree.get_children()
+        if not kids:
+            return "break"
+        cur = self.tree.focus() or kids[0]
+        if self._anchor not in kids:
+            self._anchor = cur
+        self._select_range(kids[edge], add=False)
+        self.tree.focus(kids[edge])
+        self.tree.see(kids[edge])
+        return "break"
+
     def edit_cell(self, event):
         if self.tree.identify("region", event.x, event.y) != "cell":
+            return
+        if self.tree.identify_column(event.x) == "#0":
             return
         iid = self.tree.identify_row(event.y)
         col = self.tree.identify_column(event.x)
@@ -2496,6 +2624,7 @@ class App(tk.Tk):
             self.prev.insert("", "end", values=[r[f] for f in self.tpl.fields] + [r["Copy"]],
                              tags=("stripe",) if i % 2 else ())
         self._style_rows()
+        self._sync_checks()
         rows = self.rows()
         rk = sum(1 for r in rows if any("{rack" in r.get(f, "") for f in self.tpl.fields))
         extra = f"  •  {rk} row(s) repeat per rack" if rk else "  •  no {rack} used"
@@ -2514,7 +2643,14 @@ class App(tk.Tk):
             self.filter_ent: "Show only rows containing all the words typed (Ctrl+F). Generate and Print "
                              "still use every row.",
             self.tree: "One row per label. Double-click a cell to edit (Tab moves on). Click a column header "
-                       "to sort. Orange = switch port used twice, grey = spare / NOT USE.",
+                       "to sort. Orange = switch port used twice, grey = spare / NOT USE.\n\n"
+                       "Selecting: tick the ☐ boxes, or click a row; Ctrl+click adds/removes one row, "
+                       "Shift+click selects a range, Alt+click selects every row with the same value "
+                       "(e.g. all 'SUT 2'; Ctrl+Alt+click adds). Ctrl+A all, Esc none, Space ticks the "
+                       "current row, Shift+↑/↓ extends, Ctrl+Shift+Home/End selects to the top/bottom.",
+            self.all_chk: "Select (tick) every row shown — or untick to clear. Also Ctrl+A / Esc in the table, "
+                          "or the ☐ box in the table header. Selected rows are what Delete, Duplicate, "
+                          "Iterate, Fill column and 'Print only the selected rows' work on.",
             self.cv: "Preview of every label. Click one to select its row; wheel or touchpad to scroll.",
             self.tpl_info: "Tape width, label length and number of fields of the selected template.",
         }

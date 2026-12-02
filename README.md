@@ -38,9 +38,12 @@ signed with a code-signing certificate.
 
 - **Import your files** — the bar at the top brings in rows from an **Excel / CSV** file,
   your own **P-touch template (.lbx)**, or cells **pasted from Excel**.
+- **Tick-box selection** — tick rows (or *Select all*); Shift+click for a range, Ctrl+click
+  to add one, **Alt+click** a cell to grab every row with that value (e.g. all `SUT 2`),
+  Ctrl+A / Esc for all / none.
 - **Hover help** — rest the mouse on any button, box or setting for a short explanation.
 - **Any database-linked `.lbx` template** — reads the template's merge fields and shows
-  one column per field. Drop new templates in `template\` (or *Add template…*).
+  one column per field. Drop new templates in `template\` (or *Add P-touch template* in the Import bar).
 - **Rack batches** — put `{rack}` in a cell and the row repeats for every rack in the
   Racks box (`01-04`, `12-09`, `1,3,7`). `{rack+1}` / `{rack-1}` name the next /
   previous rack for gear shared between racks; `{rackno}` gives just the number.
