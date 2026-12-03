@@ -1,0 +1,41 @@
+{
+ "template": "qsfp_switch_flag",
+ "basic": true,
+ "settings": {
+  "rack_prefix": "R",
+  "order": "rack",
+  "racks": "",
+  "copies": "1",
+  "base_name": "Basic_qsfp_switch_flag_leaf_spine_uplinks"
+ },
+ "rows": [
+  {
+   "SW Port": "SW1.49",
+   "Location": "U47",
+   "Device": "SPINE1",
+   "Dev Port": "P1",
+   "Note": "Uplink"
+  },
+  {
+   "SW Port": "SW1.50",
+   "Location": "U47",
+   "Device": "SPINE2",
+   "Dev Port": "P1",
+   "Note": "Uplink"
+  },
+  {
+   "SW Port": "SW1.51",
+   "Location": "U47",
+   "Device": "SPINE1",
+   "Dev Port": "P2",
+   "Note": "Uplink"
+  },
+  {
+   "SW Port": "SW1.52",
+   "Location": "U47",
+   "Device": "SPINE2",
+   "Dev Port": "P2",
+   "Note": "Uplink"
+  }
+ ]
+}

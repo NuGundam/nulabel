@@ -1,0 +1,45 @@
+{
+ "template": "notice",
+ "basic": true,
+ "settings": {
+  "rack_prefix": "R",
+  "order": "rack",
+  "racks": "",
+  "copies": "1",
+  "base_name": "Basic_notice_warnings"
+ },
+ "rows": [
+  {
+   "Text": "DO NOT UNPLUG",
+   "Note": ""
+  },
+  {
+   "Text": "DO NOT POWER OFF",
+   "Note": ""
+  },
+  {
+   "Text": "FEED A",
+   "Note": "PDU / power cord"
+  },
+  {
+   "Text": "FEED B",
+   "Note": "PDU / power cord"
+  },
+  {
+   "Text": "SPARE",
+   "Note": "Unused cable or port"
+  },
+  {
+   "Text": "BAD - DO NOT USE",
+   "Note": "Faulty cable, port or part"
+  },
+  {
+   "Text": "UNDER TEST",
+   "Note": ""
+  },
+  {
+   "Text": "RESERVED",
+   "Note": ""
+  }
+ ]
+}

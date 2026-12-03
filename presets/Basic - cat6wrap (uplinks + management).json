@@ -1,0 +1,33 @@
+{
+ "template": "cat6wrap",
+ "basic": true,
+ "settings": {
+  "rack_prefix": "R",
+  "order": "rack",
+  "racks": "01-04",
+  "copies": "2",
+  "base_name": "Basic_cat6wrap_uplinks_management"
+ },
+ "rows": [
+  {
+   "PORT": "{rack}.SW1.45",
+   "Device": "{rack}.PDU1.NET",
+   "Note": "PDU 1 network"
+  },
+  {
+   "PORT": "{rack}.SW1.46",
+   "Device": "{rack}.PDU2.NET",
+   "Note": "PDU 2 network"
+  },
+  {
+   "PORT": "{rack}.SW1.47",
+   "Device": "{rack}.PM.01",
+   "Note": "Power monitor"
+  },
+  {
+   "PORT": "{rack}.SW1.48",
+   "Device": "CORE1.P{rackno}",
+   "Note": "Uplink to core"
+  }
+ ]
+}

@@ -1,0 +1,19 @@
+{
+ "template": "id_plate",
+ "basic": true,
+ "settings": {
+  "rack_prefix": "R",
+  "order": "rack",
+  "racks": "01-04",
+  "copies": "2",
+  "base_name": "Basic_id_plate_rack_IDs"
+ },
+ "rows": [
+  {
+   "Title": "{rack}",
+   "Line 2": "Row A",
+   "Line 3": "Owner / contact",
+   "Note": "2 copies: front and rear of the rack"
+  }
+ ]
+}

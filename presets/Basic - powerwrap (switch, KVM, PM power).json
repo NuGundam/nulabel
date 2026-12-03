@@ -1,0 +1,38 @@
+{
+ "template": "powerwrap",
+ "basic": true,
+ "settings": {
+  "rack_prefix": "R",
+  "order": "rack",
+  "racks": "01",
+  "copies": "2",
+  "base_name": "Basic_powerwrap_switch_KVM_PM_power"
+ },
+ "rows": [
+  {
+   "PDU Outlet": "{rack}.PDU1.34",
+   "Device PSU": "{rack}.SW1.PSU1",
+   "Note": "Switch 1 PSU 1"
+  },
+  {
+   "PDU Outlet": "{rack}.PDU2.34",
+   "Device PSU": "{rack}.SW1.PSU2",
+   "Note": "Switch 1 PSU 2"
+  },
+  {
+   "PDU Outlet": "{rack}.PDU1.35",
+   "Device PSU": "{rack}.KVM.PSU",
+   "Note": "KVM"
+  },
+  {
+   "PDU Outlet": "{rack}.PDU2.35",
+   "Device PSU": "{rack}.PM.01",
+   "Note": "Power monitor"
+  },
+  {
+   "PDU Outlet": "{rack}.PDU1.36",
+   "Device PSU": "SPARE",
+   "Note": "Spare outlet"
+  }
+ ]
+}

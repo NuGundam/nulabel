@@ -1,0 +1,53 @@
+{
+ "template": "powerwrap",
+ "basic": true,
+ "settings": {
+  "rack_prefix": "R",
+  "order": "rack",
+  "racks": "01",
+  "copies": "2",
+  "base_name": "Basic_powerwrap_PDU_power_cords"
+ },
+ "rows": [
+  {
+   "PDU Outlet": "{rack}.PDU1.1",
+   "Device PSU": "{rack}.SUT1.PSU1",
+   "Note": "SUT 1 PSU 1 (feed A)"
+  },
+  {
+   "PDU Outlet": "{rack}.PDU2.1",
+   "Device PSU": "{rack}.SUT1.PSU2",
+   "Note": "SUT 1 PSU 2 (feed B)"
+  },
+  {
+   "PDU Outlet": "{rack}.PDU1.2",
+   "Device PSU": "{rack}.SUT2.PSU1",
+   "Note": "SUT 2 PSU 1 (feed A)"
+  },
+  {
+   "PDU Outlet": "{rack}.PDU2.2",
+   "Device PSU": "{rack}.SUT2.PSU2",
+   "Note": "SUT 2 PSU 2 (feed B)"
+  },
+  {
+   "PDU Outlet": "{rack}.PDU1.3",
+   "Device PSU": "{rack}.SUT3.PSU1",
+   "Note": "SUT 3 PSU 1 (feed A)"
+  },
+  {
+   "PDU Outlet": "{rack}.PDU2.3",
+   "Device PSU": "{rack}.SUT3.PSU2",
+   "Note": "SUT 3 PSU 2 (feed B)"
+  },
+  {
+   "PDU Outlet": "{rack}.PDU1.4",
+   "Device PSU": "{rack}.SUT4.PSU1",
+   "Note": "SUT 4 PSU 1 (feed A)"
+  },
+  {
+   "PDU Outlet": "{rack}.PDU2.4",
+   "Device PSU": "{rack}.SUT4.PSU2",
+   "Note": "SUT 4 PSU 2 (feed B)"
+  }
+ ]
+}

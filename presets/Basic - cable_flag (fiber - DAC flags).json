@@ -1,0 +1,33 @@
+{
+ "template": "cable_flag",
+ "basic": true,
+ "settings": {
+  "rack_prefix": "R",
+  "order": "rack",
+  "racks": "01",
+  "copies": "2",
+  "base_name": "Basic_cable_flag_fiber_DAC_flags"
+ },
+ "rows": [
+  {
+   "From": "{rack}.SW1.49",
+   "To": "{rack}.SUT1.NIC1.P0",
+   "Note": "SUT 1 100G"
+  },
+  {
+   "From": "{rack}.SW1.50",
+   "To": "{rack}.SUT2.NIC1.P0",
+   "Note": "SUT 2 100G"
+  },
+  {
+   "From": "{rack}.SW1.51",
+   "To": "{rack}.SUT3.NIC1.P0",
+   "Note": "SUT 3 100G"
+  },
+  {
+   "From": "{rack}.SW1.52",
+   "To": "{rack}.SUT4.NIC1.P0",
+   "Note": "SUT 4 100G"
+  }
+ ]
+}

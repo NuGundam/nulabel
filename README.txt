@@ -113,6 +113,23 @@ How to use
   already exists it asks before replacing it, and the saved preset becomes
   the one that loads next time you pick that template.
 
+Templates included
+  cat6wrap          12 mm  cable wrap: switch port / device, repeated around the cable
+  powerwrap         12 mm  the same wrap for power cords: PDU outlet / device PSU
+  cable_flag        12 mm  fold-over flag for fiber / DAC / uplinks: From / To on both halves
+  qsfp_switch_flag  12 mm  QSFP flag: switch port, location, device, device port
+  device_tag        12 mm  device name + an info line (servers, switches, PDUs, KVM)
+  notice            12 mm  white-on-black one-liner: DO NOT UNPLUG, FEED A, SPARE ...
+  port_strip        12 mm  6 boxed numbers in a row (15 mm each) for port / outlet groups
+  num               12 mm  one small number / name per label (U numbers, ports, racks)
+  id_plate          36 mm  big 3-line plate: rack IDs, PDU feeds, switch names
+  PX3-5905V ...     36 mm  Raritan PX3 PDU outlet strip
+  Each has one or more "Basic - <template> (...)" starter presets: patch panel
+  to switch, uplinks + management, PDU power cords, rack units U01-U48,
+  ports 1-48, rack names, rack ID plates, PDU feed plates, warnings ...
+  The new layouts are ordinary .lbx files: open one in P-touch Editor to
+  change sizes or fonts (port_strip's 15 mm cell width, for example).
+
 Presets included
   Basic - <template>      a small starter preset for every template, always
                           listed first in Preset. A template added later gets

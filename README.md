@@ -61,6 +61,24 @@ signed with a code-signing certificate.
 
 Full user guide: [`README.txt`](README.txt).
 
+## Templates included
+
+| Template | Tape | For |
+|---|---|---|
+| `cat6wrap` | 12 mm | cable wrap — switch port / device, repeated around the cable |
+| `powerwrap` | 12 mm | the same wrap for power cords — PDU outlet / device PSU |
+| `cable_flag` | 12 mm | fold-over flag for fiber / DAC / uplinks — From / To on both halves |
+| `qsfp_switch_flag` | 12 mm | QSFP flag — switch port, location, device, device port |
+| `device_tag` | 12 mm | device name + info line (servers, switches, PDUs, KVM) |
+| `notice` | 12 mm | white-on-black one-liner — DO NOT UNPLUG, FEED A, SPARE … |
+| `port_strip` | 12 mm | 6 boxed numbers in a row for port / outlet groups |
+| `num` | 12 mm | one small number or name per label (U numbers, ports, racks) |
+| `id_plate` | 36 mm | big 3-line plate — rack IDs, PDU feeds, switch names |
+| `PX3-5905V - 208V - TopFeed` | 36 mm | Raritan PX3 PDU outlet strip |
+
+Each comes with one or more *Basic* starter presets (patch panel to switch, uplinks,
+PDU power cords, rack units U01–U48, rack ID plates, warnings …).
+
 ## Folder layout
 
 | Path | What |

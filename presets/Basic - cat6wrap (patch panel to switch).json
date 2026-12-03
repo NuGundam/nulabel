@@ -1,0 +1,133 @@
+{
+ "template": "cat6wrap",
+ "basic": true,
+ "settings": {
+  "rack_prefix": "R",
+  "order": "rack",
+  "racks": "01",
+  "copies": "2",
+  "base_name": "Basic_cat6wrap_patch_panel_to_switch"
+ },
+ "rows": [
+  {
+   "PORT": "{rack}.PP1.01",
+   "Device": "{rack}.SW1.1",
+   "Note": "Patch panel port 1"
+  },
+  {
+   "PORT": "{rack}.PP1.02",
+   "Device": "{rack}.SW1.2",
+   "Note": "Patch panel port 2"
+  },
+  {
+   "PORT": "{rack}.PP1.03",
+   "Device": "{rack}.SW1.3",
+   "Note": "Patch panel port 3"
+  },
+  {
+   "PORT": "{rack}.PP1.04",
+   "Device": "{rack}.SW1.4",
+   "Note": "Patch panel port 4"
+  },
+  {
+   "PORT": "{rack}.PP1.05",
+   "Device": "{rack}.SW1.5",
+   "Note": "Patch panel port 5"
+  },
+  {
+   "PORT": "{rack}.PP1.06",
+   "Device": "{rack}.SW1.6",
+   "Note": "Patch panel port 6"
+  },
+  {
+   "PORT": "{rack}.PP1.07",
+   "Device": "{rack}.SW1.7",
+   "Note": "Patch panel port 7"
+  },
+  {
+   "PORT": "{rack}.PP1.08",
+   "Device": "{rack}.SW1.8",
+   "Note": "Patch panel port 8"
+  },
+  {
+   "PORT": "{rack}.PP1.09",
+   "Device": "{rack}.SW1.9",
+   "Note": "Patch panel port 9"
+  },
+  {
+   "PORT": "{rack}.PP1.10",
+   "Device": "{rack}.SW1.10",
+   "Note": "Patch panel port 10"
+  },
+  {
+   "PORT": "{rack}.PP1.11",
+   "Device": "{rack}.SW1.11",
+   "Note": "Patch panel port 11"
+  },
+  {
+   "PORT": "{rack}.PP1.12",
+   "Device": "{rack}.SW1.12",
+   "Note": "Patch panel port 12"
+  },
+  {
+   "PORT": "{rack}.PP1.13",
+   "Device": "{rack}.SW1.13",
+   "Note": "Patch panel port 13"
+  },
+  {
+   "PORT": "{rack}.PP1.14",
+   "Device": "{rack}.SW1.14",
+   "Note": "Patch panel port 14"
+  },
+  {
+   "PORT": "{rack}.PP1.15",
+   "Device": "{rack}.SW1.15",
+   "Note": "Patch panel port 15"
+  },
+  {
+   "PORT": "{rack}.PP1.16",
+   "Device": "{rack}.SW1.16",
+   "Note": "Patch panel port 16"
+  },
+  {
+   "PORT": "{rack}.PP1.17",
+   "Device": "{rack}.SW1.17",
+   "Note": "Patch panel port 17"
+  },
+  {
+   "PORT": "{rack}.PP1.18",
+   "Device": "{rack}.SW1.18",
+   "Note": "Patch panel port 18"
+  },
+  {
+   "PORT": "{rack}.PP1.19",
+   "Device": "{rack}.SW1.19",
+   "Note": "Patch panel port 19"
+  },
+  {
+   "PORT": "{rack}.PP1.20",
+   "Device": "{rack}.SW1.20",
+   "Note": "Patch panel port 20"
+  },
+  {
+   "PORT": "{rack}.PP1.21",
+   "Device": "{rack}.SW1.21",
+   "Note": "Patch panel port 21"
+  },
+  {
+   "PORT": "{rack}.PP1.22",
+   "Device": "{rack}.SW1.22",
+   "Note": "Patch panel port 22"
+  },
+  {
+   "PORT": "{rack}.PP1.23",
+   "Device": "{rack}.SW1.23",
+   "Note": "Patch panel port 23"
+  },
+  {
+   "PORT": "{rack}.PP1.24",
+   "Device": "{rack}.SW1.24",
+   "Note": "Patch panel port 24"
+  }
+ ]
+}

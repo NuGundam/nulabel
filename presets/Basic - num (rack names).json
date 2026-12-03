@@ -1,0 +1,17 @@
+{
+ "template": "num",
+ "basic": true,
+ "settings": {
+  "rack_prefix": "R",
+  "order": "rack",
+  "racks": "01-12",
+  "copies": "1",
+  "base_name": "Basic_num_rack_names"
+ },
+ "rows": [
+  {
+   "F1": "{rack}",
+   "Note": "One per rack in the Racks box"
+  }
+ ]
+}

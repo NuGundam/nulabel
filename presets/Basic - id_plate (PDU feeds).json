@@ -1,0 +1,25 @@
+{
+ "template": "id_plate",
+ "basic": true,
+ "settings": {
+  "rack_prefix": "R",
+  "order": "rack",
+  "racks": "01",
+  "copies": "1",
+  "base_name": "Basic_id_plate_PDU_feeds"
+ },
+ "rows": [
+  {
+   "Title": "{rack}.PDU1",
+   "Line 2": "FEED A - 208V 30A",
+   "Line 3": "Panel ___ / Breaker ___",
+   "Note": "Left PDU"
+  },
+  {
+   "Title": "{rack}.PDU2",
+   "Line 2": "FEED B - 208V 30A",
+   "Line 3": "Panel ___ / Breaker ___",
+   "Note": "Right PDU"
+  }
+ ]
+}

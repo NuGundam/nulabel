@@ -1,0 +1,38 @@
+{
+ "template": "device_tag",
+ "basic": true,
+ "settings": {
+  "rack_prefix": "R",
+  "order": "rack",
+  "racks": "01",
+  "copies": "1",
+  "base_name": "Basic_device_tag_switch_PDU_KVM_PM"
+ },
+ "rows": [
+  {
+   "Name": "{rack}.SW1.U47",
+   "Info": "1G management switch",
+   "Note": "Top-of-rack switch"
+  },
+  {
+   "Name": "{rack}.KVM.U45",
+   "Info": "KVM console",
+   "Note": "KVM"
+  },
+  {
+   "Name": "{rack}.PDU1",
+   "Info": "Feed A - 208V 30A",
+   "Note": "PDU 1"
+  },
+  {
+   "Name": "{rack}.PDU2",
+   "Info": "Feed B - 208V 30A",
+   "Note": "PDU 2"
+  },
+  {
+   "Name": "{rack}.PM.01",
+   "Info": "Power monitor",
+   "Note": ""
+  }
+ ]
+}

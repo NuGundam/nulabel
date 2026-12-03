@@ -1,0 +1,28 @@
+{
+ "template": "cable_flag",
+ "basic": true,
+ "settings": {
+  "rack_prefix": "R",
+  "order": "rack",
+  "racks": "01-04",
+  "copies": "2",
+  "base_name": "Basic_cable_flag_uplinks_between_racks"
+ },
+ "rows": [
+  {
+   "From": "{rack}.SW1.53",
+   "To": "{rack+1}.SW1.54",
+   "Note": "Uplink to the next rack"
+  },
+  {
+   "From": "{rack}.SW1.55",
+   "To": "CORE1.P{rackno}",
+   "Note": "Uplink to core 1"
+  },
+  {
+   "From": "{rack}.SW1.56",
+   "To": "CORE2.P{rackno}",
+   "Note": "Uplink to core 2"
+  }
+ ]
+}

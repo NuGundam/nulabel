@@ -1,0 +1,33 @@
+{
+ "template": "device_tag",
+ "basic": true,
+ "settings": {
+  "rack_prefix": "R",
+  "order": "rack",
+  "racks": "01",
+  "copies": "1",
+  "base_name": "Basic_device_tag_servers"
+ },
+ "rows": [
+  {
+   "Name": "{rack}.SUT1.U01",
+   "Info": "SUT 1 - Asset ______",
+   "Note": "SUT 1"
+  },
+  {
+   "Name": "{rack}.SUT2.U05",
+   "Info": "SUT 2 - Asset ______",
+   "Note": "SUT 2"
+  },
+  {
+   "Name": "{rack}.SUT3.U09",
+   "Info": "SUT 3 - Asset ______",
+   "Note": "SUT 3"
+  },
+  {
+   "Name": "{rack}.SUT4.U13",
+   "Info": "SUT 4 - Asset ______",
+   "Note": "SUT 4"
+  }
+ ]
+}

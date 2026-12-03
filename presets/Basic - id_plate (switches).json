@@ -1,0 +1,25 @@
+{
+ "template": "id_plate",
+ "basic": true,
+ "settings": {
+  "rack_prefix": "R",
+  "order": "rack",
+  "racks": "01",
+  "copies": "1",
+  "base_name": "Basic_id_plate_switches"
+ },
+ "rows": [
+  {
+   "Title": "{rack}.SW1",
+   "Line 2": "1G management - U47",
+   "Line 3": "Mgmt IP ______",
+   "Note": ""
+  },
+  {
+   "Title": "{rack}.SW2",
+   "Line 2": "100G data - U46",
+   "Line 3": "Mgmt IP ______",
+   "Note": ""
+  }
+ ]
+}
