@@ -23,7 +23,7 @@ zip, and double-click **`nulabel.exe`**. Nothing to install.
 
 ### Updating with nulabel-setup.exe
 
-Releases after v1.5.1 also have **`nulabel-setup.exe`**. It searches the PC for copies of
+Each Release also has **`nulabel-setup.exe`**. It searches the PC for copies of
 nulabel (Desktop, Documents, Downloads, OneDrive, Program Files, and every folder nulabel
 has been started from) and lists them with their version. Pick one and click **Update**, or
 choose **Install to this folder** and *Browse…* to put a copy somewhere else.

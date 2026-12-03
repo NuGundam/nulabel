@@ -56,7 +56,7 @@ def file_version(path):
         ffi = ctypes.cast(p, ctypes.POINTER(wintypes.DWORD * 4)).contents
         ms, ls = ffi[2], ffi[3]
         parts = [ms >> 16, ms & 0xFFFF, ls >> 16, ls & 0xFFFF]
-        while len(parts) > 2 and parts[-1] == 0:
+        while len(parts) > 3 and parts[-1] == 0:
             parts.pop()
         return ".".join(map(str, parts))
     except (OSError, AttributeError):
