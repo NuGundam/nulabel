@@ -12,6 +12,13 @@ Folder contents
   Labels\               generated .lbx + _DATABASE_*.csv files go here
   source\               Python source code (only needed to change the tool)
 
+Updating an existing copy
+  Run nulabel-setup.exe. It finds the copies of nulabel on this PC; pick one and
+  click Update, or choose "Install to this folder" to put a copy elsewhere.
+  Only the program is replaced (nulabel.exe, README.txt, source\). Your own
+  templates, presets, printer profiles, settings and Labels\ are kept; new
+  templates/presets from the update are added. Old program files go to _backup\.
+
 How to use
   0. Bringing in your own files: the "Import your files" bar near the top has
        Import Excel / CSV...          rows from a spreadsheet

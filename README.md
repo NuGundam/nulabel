@@ -21,6 +21,21 @@ cuts in between, previewed as the tape comes out.*
 Download **`nulabel.zip`** from the latest [Release](../../releases), extract the whole
 zip, and double-click **`nulabel.exe`**. Nothing to install.
 
+### Updating with nulabel-setup.exe
+
+Releases after v1.5.1 also have **`nulabel-setup.exe`**. It searches the PC for copies of
+nulabel (Desktop, Documents, Downloads, OneDrive, Program Files, and every folder nulabel
+has been started from) and lists them with their version. Pick one and click **Update**, or
+choose **Install to this folder** and *Browse…* to put a copy somewhere else.
+
+- Updating replaces only the program: `nulabel.exe`, `README.txt`, `source\`.
+- Your templates, presets and printer profiles are **never overwritten**; new ones that ship
+  with the update are added next to them. `settings.json` and `Labels\` are left alone.
+- The replaced program files are kept in `_backup\` in that folder (last 3 updates).
+- If nulabel is open there, setup offers to close it (it saves your table first).
+- Optional desktop / Start menu shortcuts. Files setup writes aren't marked as downloaded,
+  so only setup itself can trigger the SmartScreen warning below.
+
 ### Avoiding the "Windows protected your PC" warning
 
 Windows shows it for programs that are **not code-signed** *and* were **downloaded**
@@ -110,3 +125,11 @@ pyinstaller --onefile --windowed --name nulabel --icon source\nulabel.ico --add-
 
 Copy `dist\nulabel.exe` next to `template\` and `presets\` (it finds those folders next to
 the .exe). Headless batch: `nulabel.exe --batch "<preset name>"`.
+
+Build the setup (run in a folder holding `nulabel.exe`, `README.txt`, `template\`,
+`presets\`, `printer_profiles\`, `source\` — it bundles those as the payload):
+
+```powershell
+python source\nulabel_setup.pyw --make-payload payload .
+pyinstaller --onefile --windowed --name nulabel-setup --icon source\nulabel.ico --add-data "source\nulabel.ico;." --add-data "payload;payload" --version-file source\setup_version_info.txt source\nulabel_setup.pyw
+```

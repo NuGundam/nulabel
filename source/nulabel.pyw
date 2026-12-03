@@ -262,7 +262,7 @@ TIPS = {
     # table buttons
     "↶ Undo": "Undo the last change to the table (Ctrl+Z).",
     "↷ Redo": "Redo what was undone (Ctrl+Y).",
-    "Add": "Add an empty row at the end and start typing in it.",
+    "Add": "Add an empty row below the selected row (or at the end) and start typing in it.",
     "Iterate…": "Continue a series from the selected row(s): SW1.45 -> SW1.46, U01 -> U02 …, optionally counting "
                 "up the rack too (Ctrl+I).",
     "Duplicate": "Copy the selected rows (Ctrl+D).",
@@ -299,10 +299,76 @@ TIPS = {
 }
 
 
+class ComboItemTip:
+    """Dropdown lists (ttk.Combobox) cut long entries off at the box width. Hovering an
+    entry that doesn't fit shows its full text in a small box next to it."""
+
+    def __init__(self, cb):
+        self.cb, self.tip, self.shown = cb, None, None
+        try:
+            self.pd = str(cb.tk.call("ttk::combobox::PopdownWindow", cb))
+        except tk.TclError:
+            return
+        self.lb = self.pd + ".f.l"
+        motion = cb.register(self._motion)
+        leave = cb.register(self._hide)
+        cb.tk.call("bind", self.lb, "<Motion>", motion + " %x %y")
+        cb.tk.call("bind", self.lb, "<Leave>", "+" + leave)
+        cb.tk.call("bind", self.pd, "<Unmap>", "+" + leave)
+
+    def _motion(self, x, y):
+        tk_ = self.cb.tk
+        try:
+            idx = int(tk_.call(self.lb, "nearest", y))
+            text = str(tk_.call(self.lb, "get", idx))
+            bbox = tk_.splitlist(tk_.call(self.lb, "bbox", idx))
+            fnt = tkfont.Font(root=self.cb, font=tk_.call(self.lb, "cget", "-font"))
+            width = int(tk_.call("winfo", "width", self.lb))
+        except (tk.TclError, ValueError):
+            return
+        if not text or not bbox or fnt.measure(text) <= width - 10:
+            self._hide()
+            return
+        if self.shown == idx and self.tip:
+            return
+        self._hide()
+        c = Tooltip.colors
+        tip = tk.Toplevel(self.cb)
+        tip.wm_overrideredirect(True)
+        try:
+            tip.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        fr = tk.Frame(tip, background=c["border"], padx=1, pady=1)
+        fr.pack()
+        tk.Label(fr, text=text, background=c["bg"], foreground=c["fg"], font=("Segoe UI", 9),
+                 padx=6, pady=2).pack()
+        tip.update_idletasks()
+        rx = int(tk_.call("winfo", "rootx", self.lb))
+        ry = int(tk_.call("winfo", "rooty", self.lb)) + int(bbox[1]) - 3
+        sw, tw = tip.winfo_screenwidth(), tip.winfo_reqwidth()
+        tx = rx + width + 2
+        if tx + tw > sw - 4:  # no room on the right: lay it over the entry instead
+            tx = max(4, rx)
+        tip.wm_geometry(f"+{tx}+{ry}")
+        self.tip, self.shown = tip, idx
+
+    def _hide(self, *_):
+        if self.tip is not None:
+            try:
+                self.tip.destroy()
+            except tk.TclError:
+                pass
+        self.tip, self.shown = None, None
+
+
 def attach_tips(root, extra=None):
-    """Give every widget with a known text (and any widget in `extra`) a hover tip."""
+    """Give every widget with a known text (and any widget in `extra`) a hover tip.
+    Dropdown lists also get a full-text box for entries that are cut off."""
     tips = dict(TIPS)
     def walk(w):
+        if isinstance(w, ttk.Combobox) and not getattr(w, "_item_tip", None):
+            w._item_tip = ComboItemTip(w)
         try:
             txt = str(w.cget("text"))
         except (tk.TclError, AttributeError):
@@ -4280,6 +4346,18 @@ def run_batch(preset_name):
         f.write(f"{preset_name}: {len(recs)} labels -> {lbx}\n")
 
 
+def remember_install():
+    """Note this copy's folder in the registry so nulabel-setup can find it to update it."""
+    if not getattr(sys, "frozen", False):
+        return
+    try:
+        import winreg
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\nulabel\Installs") as k:
+            winreg.SetValueEx(k, HERE, 0, winreg.REG_SZ, VERSION)
+    except OSError:
+        pass
+
+
 if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "--batch":
         run_batch(sys.argv[2])
@@ -4288,4 +4366,5 @@ if __name__ == "__main__":
         tk.Tk().withdraw()
         messagebox.showerror("Missing package", "openpyxl is required.\nRun:  pip install openpyxl")
         sys.exit(1)
+    remember_install()
     App().mainloop()
