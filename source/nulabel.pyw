@@ -1594,13 +1594,43 @@ def _win_exe(hwnd):
         k32.CloseHandle(h)
 
 
+_POPUP_LOGGED = set()
+
+
+def _is_driver_exe(path):
+    """The driver's status monitor runs from the driver store (…\\DriverStore\\FileRepository\\bsp19av.inf_…\\
+    bsp19aM.EXE), the spooler's driver folder or Brother's own folder. Windows' print-queue window has the
+    same title but runs in explorer / rundll32 / printui, so those never count."""
+    p = path.lower()
+    name = os.path.basename(p)
+    if name in ("explorer.exe", "rundll32.exe", "printui.exe", "printmanagement.exe", "systemsettings.exe",
+                os.path.basename(sys.executable).lower()):
+        return False
+    return (not p or "\\driverstore\\" in p or "\\spool\\drivers\\" in p or "brother" in p
+            or bool(re.match(r"b\w+m\.exe$", name)))
+
+
 def driver_popups(printer, any_process=False):
     """Top-level windows of the printer driver's progress popup for this printer."""
+    import time
     found = []
 
     def cb(hwnd, _):
-        if _win_text(hwnd) == printer and (any_process or "\\spool\\drivers\\" in _win_exe(hwnd).lower()):
-            found.append(hwnd)
+        title = _win_text(hwnd)
+        if title.strip() == printer or (title.startswith(printer) and len(title) < len(printer) + 4):
+            exe = _win_exe(hwnd)
+            ok = any_process or _is_driver_exe(exe)
+            if ok:
+                found.append(hwnd)
+            key = (hwnd, ok)
+            if key not in _POPUP_LOGGED:  # note what was seen, to sort out a popup that isn't hidden
+                _POPUP_LOGGED.add(key)
+                try:
+                    with open(os.path.join(HERE, "printer_popup.log"), "a", encoding="utf-8") as f:
+                        f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {'hide' if ok else 'skip'}  "
+                                f"title={title!r} exe={exe!r} hwnd={hwnd}\n")
+                except OSError:
+                    pass
         return True
     _user32.EnumWindows(_WNDENUM(cb), 0)
     return found
@@ -1632,7 +1662,13 @@ def set_popup_visible(hwnd, visible):
         _user32.SetWindowLongW(hwnd, -20, ex & ~0x20)  # clicks reach it again
     else:
         _user32.SetWindowLongW(hwnd, -20, ex | 0x80000 | 0x20)  # WS_EX_LAYERED | WS_EX_TRANSPARENT
-        _user32.SetLayeredWindowAttributes(hwnd, 0, 0, 2)
+        if not _user32.SetLayeredWindowAttributes(hwnd, 0, 0, 2):
+            err = ctypes.GetLastError()
+            try:
+                with open(os.path.join(HERE, "printer_popup.log"), "a", encoding="utf-8") as f:
+                    f.write(f"   couldn't hide hwnd={hwnd} (Windows error {err})\n")
+            except OSError:
+                pass
 
 
 class GdiLabelPrinter:

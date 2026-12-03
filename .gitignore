@@ -11,3 +11,4 @@ dist/
 # the program itself is shipped as a GitHub Release, not committed
 *.exe
 *.zip
+printer_popup.log
