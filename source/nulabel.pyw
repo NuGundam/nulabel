@@ -3996,6 +3996,8 @@ class App(tk.Tk):
             disable(left)
             zc.state(["disabled"])
             cancel_btn.config(text="Close", command=lambda: leave())
+            go_btn.config(text="Cancel print", command=lambda: cancel_print())
+            go_btn.state(["!disabled"])
             win.protocol("WM_DELETE_WINDOW", lambda: leave())
             win.bind("<Escape>", lambda e: leave())
             bar.configure(maximum=n, value=0)
@@ -4023,6 +4025,33 @@ class App(tk.Tk):
                 stop_timers()
                 if win.winfo_exists():
                     win.destroy()
+
+            def cancel_print():
+                """Stop the job: take it out of the printer's queue and close the window."""
+                if t["closing"]:
+                    return
+                left_n = n - t["shown"]
+                if not messagebox.askyesno("Cancel print", f"Stop printing? {left_n} of {n} label(s) aren't "
+                                           "printed yet.", parent=win, icon="warning"):
+                    return
+                if t["closing"] or not win.winfo_exists():  # finished while the question was open
+                    return
+                jobs = print_jobs(printer)
+                job = next((j for j in jobs if j["id"] == job_id), None) if job_id else \
+                    next((j for j in jobs if j["doc"] == doc), None)
+                t["closing"] = True
+                finish()
+                if job is not None:
+                    control_job(printer, job["id"], "delete")
+                    self.say(f"Print cancelled. About {t['shown']} of {n} label(s) were printed; the label "
+                             "that was printing may still finish.", ok=False)
+                else:  # the whole job is already in the printer's memory
+                    self.say("The labels were already sent to the printer, so Windows can't stop them. To stop "
+                             "now, press the printer's power button.", ok=False)
+                    messagebox.showwarning(
+                        "Cancel print", "All labels were already sent to the printer, so Windows can't stop "
+                        "them anymore.\n\nTo stop now, press the printer's power button (on P-touch printers "
+                        "this cancels the print).")
 
             def leave():
                 """Close the window; the main window keeps watching the job."""
@@ -4116,6 +4145,7 @@ class App(tk.Tk):
                 bar.configure(value=t["shown"])
                 if t["shown"] >= n:
                     info.config(text=f"✔ All {n} label(s) printed.", style="Ok.TLabel")
+                    go_btn.state(["disabled"])
                     if not t["closing"]:
                         t["closing"] = True
                         self.say(f"Printed {n} label(s) on {printer}.")
