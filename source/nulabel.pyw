@@ -3746,7 +3746,8 @@ class App(tk.Tk):
         bf.pack(side="bottom", fill="x", pady=(10, 0))
         go_btn = ttk.Button(bf, text="Print", command=lambda: go())
         go_btn.pack(side="right", padx=(4, 0))
-        ttk.Button(bf, text="Cancel", command=win.destroy).pack(side="right")
+        cancel_btn = ttk.Button(bf, text="Cancel", command=win.destroy)
+        cancel_btn.pack(side="right")
 
         # ---- preview: the tape strip with cut / half-cut marks
         tb = ttk.Frame(right)
@@ -3800,17 +3801,18 @@ class App(tk.Tk):
             gap = 14
             x = y = 20
             mark = lambda x0, y0, x1, y1, color, dash: canvas.create_line(x0, y0, x1, y1, fill=color, width=2,
-                                                                          dash=dash)
+                                                                          dash=dash, tags=(f"L{i}",))
             for i, rec in enumerate(show):
                 # wrap the tape onto a new row/column when it reaches the edge of the view
                 if along_x and x > 20 and x + lw > vw - 20:
                     x, y = 20, y + lh + gap + 22
                 elif not along_x and y > 20 and y + lh > vh - 10:
                     x, y = x + lw + gap + 30, 20
-                r.draw(canvas, x, y, sc, rec, tag="p")
+                lt = ("p", f"L{i}")
+                r.draw(canvas, x, y, sc, rec, tag=lt)
                 canvas.create_text((x + 3, y - 3) if along_x else (x - 4, y + 3),
                                    anchor="sw" if along_x else "ne", text=f"#{i + 1}",
-                                   fill=self.pal["caption"], font=("Segoe UI", 8))
+                                   fill=self.pal["caption"], font=("Segoe UI", 8), tags=(f"L{i}", f"N{i}"))
                 last = i == len(recs) - 1
                 if last:
                     if c["chain"] and not c["trim"]:
@@ -3835,7 +3837,7 @@ class App(tk.Tk):
                     mark(*seg, "#e53935", None)
                     canvas.create_text(seg[0] + (0 if along_x else -2), seg[1] - (2 if along_x else 0),
                                        text="✂", fill="#e53935", anchor="s" if along_x else "e",
-                                       font=("Segoe UI Symbol", 10))
+                                       font=("Segoe UI Symbol", 10), tags=(f"L{i}",))
                 elif kind == "half":
                     mark(*seg, "#fb8c00", (6, 3))
                 elif kind == "none":
@@ -3862,7 +3864,7 @@ class App(tk.Tk):
             if bb:
                 canvas.configure(scrollregion=(0, 0, bb[2] + 30, bb[3] + 30))
 
-        canvas.bind("<Configure>", lambda e: redraw() if zoom.get() == "Fit" else None)
+        canvas.bind("<Configure>", lambda e: redraw() if zoom.get() == "Fit" and not state.get("printing") else None)
         pcb.bind("<<ComboboxSelected>>", load_cut_defaults)
 
         def go():
@@ -3905,7 +3907,7 @@ class App(tk.Tk):
 
             def step(i, total):
                 bar.configure(value=i)
-                info.config(text=f"Sending label {i} of {total}…")
+                info.config(text=f"Sending label {i} of {total} to the printer…")
                 win.update()
 
             doc = self.v["base_name"].get() or "Labels"
@@ -3919,9 +3921,161 @@ class App(tk.Tk):
                 messagebox.showerror("Print", (f"{problem[0]}\n\nTo continue: {problem[1]}" if problem
                                                else f"Printing failed:\n{ex}"), parent=win)
                 return
-            win.destroy()
             self.say(f"Sent {done} label(s) to {printer} — printing…")
-            self._watch_print_job(printer, getattr(gp, "job_id", 0), doc, tape_mm, done)
+            show_printing(printer, getattr(gp, "job_id", 0), doc, done, c)
+
+        def show_printing(printer, job_id, doc, n, c):
+            """Keep the window open while the labels come out: the label being printed pulses, printed
+            labels fade away, and the window closes when all are done. The spooler only says when the
+            whole job has left the queue, so the label in progress is estimated from the tape speed."""
+            import time
+            state["printing"] = True
+            redraw()  # fresh layout, then freeze it (no relayout while printing)
+
+            def disable(w):
+                for ch in w.winfo_children():
+                    if ch is not cancel_btn:
+                        try:
+                            ch.state(["disabled"])
+                        except (AttributeError, tk.TclError):
+                            pass
+                    disable(ch)
+            disable(left)
+            zc.state(["disabled"])
+            cancel_btn.config(text="Close", command=lambda: leave())
+            win.protocol("WM_DELETE_WINDOW", lambda: leave())
+            win.bind("<Escape>", lambda e: leave())
+            bar.configure(maximum=n, value=0)
+            bg = [v // 257 for v in canvas.winfo_rgb(self.pal["canvas"])]
+            accent = self.pal["select"]
+            # seconds per label: the PT-P910BT feeds ~40-60 mm/s; a cut adds about a second
+            cuts = (c.get("auto") or c.get("half")) if state["supported"] else True
+            per = len_mm / 45.0 + (0.9 if cuts else 0.25)
+            lead = 1.5  # the printer feeds some tape and warms up before the first label
+            t = {"t0": time.time(), "seen": False, "gone": False, "shown": 0, "fades": {}, "frame": 0,
+                 "closing": False, "after": []}
+
+            def later(ms, fn):
+                t["after"].append(win.after(ms, fn))
+
+            def stop_timers():
+                for a in t["after"]:
+                    try:
+                        win.after_cancel(a)
+                    except tk.TclError:
+                        pass
+                t["after"].clear()
+
+            def finish():
+                stop_timers()
+                if win.winfo_exists():
+                    win.destroy()
+
+            def leave():
+                """Close the window; the main window keeps watching the job."""
+                stop_timers()
+                done_all = t["closing"]
+                t["closing"] = True
+                win.destroy()
+                if not done_all:
+                    self._watch_print_job(printer, job_id, doc, tape_mm, n, t["t0"], t["seen"])
+
+            def start_fade(i):
+                items = []
+                for it in canvas.find_withtag(f"L{i}"):
+                    cols = {}
+                    for opt in ("fill", "outline"):
+                        try:
+                            v = canvas.itemcget(it, opt)
+                        except tk.TclError:
+                            continue
+                        if v:
+                            cols[opt] = [x // 257 for x in canvas.winfo_rgb(v)]
+                    items.append((it, cols))
+                t["fades"][i] = [0, items]
+
+            def poll():
+                """Ask the spooler about the job (every 0.5 s)."""
+                if t["closing"] or not win.winfo_exists():
+                    return
+                jobs = print_jobs(printer)
+                job = next((j for j in jobs if j["id"] == job_id), None) if job_id else \
+                    next((j for j in jobs if j["doc"] == doc), None)
+                if job is not None:
+                    t["seen"] = True
+                    if job["status"] & JOB_STUCK and not job["status"] & JOB_DELETING:
+                        t["closing"] = True
+                        finish()
+                        self._print_problem(printer, job, doc, tape_mm, n, t["t0"])
+                        return
+                elif t["seen"] or time.time() - t["t0"] > 3:
+                    t["gone"] = True
+                if time.time() - t["t0"] > max(180, n * 30):
+                    leave()
+                    return
+                later(500, poll)
+
+            def tick():
+                """Animation frame (25 per second)."""
+                if not win.winfo_exists() or (t["closing"] and not t["fades"] and t["shown"] < n):
+                    return
+                t["frame"] += 1
+                est = int(max(0.0, time.time() - t["t0"] - lead) / per)
+                target = min(n, est) if t["gone"] else min(n - 1, est)
+                while t["shown"] < target:  # labels finished since the last frame start fading
+                    start_fade(t["shown"])
+                    t["shown"] += 1
+                for i, (f, items) in list(t["fades"].items()):
+                    f += 1
+                    a = min(1.0, f / 14)
+                    for it, cols in items:
+                        for opt, rgb in cols.items():
+                            mix = [round(c0 + (c1 - c0) * a) for c0, c1 in zip(rgb, bg)]
+                            try:
+                                canvas.itemconfigure(it, **{opt: "#%02x%02x%02x" % tuple(mix)})
+                            except tk.TclError:
+                                pass
+                    if a >= 1.0:
+                        canvas.delete(f"L{i}")
+                        del t["fades"][i]
+                    else:
+                        t["fades"][i][0] = f
+                # pulse an outline round the label being printed
+                canvas.delete("hl")
+                cur = t["shown"]
+                if cur < n:
+                    bb = canvas.bbox(f"L{cur}&&p")  # the label itself, without its number / cut mark
+                    if bb:
+                        import math
+                        k = (math.sin(t["frame"] / 4.0) + 1) / 2
+                        acc = [x // 257 for x in canvas.winfo_rgb(accent)]
+                        col = "#%02x%02x%02x" % tuple(round(b0 + (a0 - b0) * (0.35 + 0.65 * k)) for a0, b0 in zip(acc, bg))
+                        canvas.create_rectangle(bb[0] - 3, bb[1] - 3, bb[2] + 3, bb[3] + 3, outline=col,
+                                                width=3, tags="hl")
+                        canvas.create_text(bb[0] + 2, bb[1] - 4, anchor="sw", text=f"#{cur + 1}  Printing…",
+                                           fill=col, font=("Segoe UI", 8, "bold"), tags="hl")
+                        canvas.delete(f"N{cur}")
+                        # keep it in view
+                        sr = canvas.bbox("all")
+                        top, bottom = canvas.canvasy(0), canvas.canvasy(canvas.winfo_height())
+                        if sr and (bb[1] < top or bb[3] > bottom) and sr[3] > 0:
+                            canvas.yview_moveto(max(0, bb[1] - 30) / max(1, sr[3] + 30))
+                bar.configure(value=t["shown"])
+                if t["shown"] >= n:
+                    info.config(text=f"✔ All {n} label(s) printed.", style="Ok.TLabel")
+                    if not t["closing"]:
+                        t["closing"] = True
+                        self.say(f"Printed {n} label(s) on {printer}.")
+                    if not t["fades"]:  # last one has faded: close shortly after
+                        stop_timers()
+                        win.after(900, finish)
+                        return
+                else:
+                    info.config(text=f"Printing label {cur + 1} of {n}…", style="TLabel")
+                later(40, tick)
+
+            later(500, poll)
+            tick()
 
         win.bind("<Escape>", lambda e: win.destroy())
         attach_tips(win, {pcb: "Which printer to use. Brother label printers are listed first; your choice is "
