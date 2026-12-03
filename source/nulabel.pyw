@@ -42,14 +42,14 @@ else:
     HERE = os.path.dirname(os.path.abspath(__file__))
     if os.path.basename(HERE).lower() == "source":
         HERE = os.path.dirname(HERE)
-VERSION = "1.5.0"  # shown in the window title; keep source/version_info.txt in step
+VERSION = "1.5.1"  # shown in the window title; keep source/version_info.txt in step
 BOX_OFF, BOX_ON = "☐", "☒"   # table tick boxes (ticked = X)
 BOX_SOME = BOX_OFF   # some rows ticked: the "N selected" count says how many
 TABLE_TIP = ("Select all ticks every row shown — untick to clear. Ticked rows are what Delete, Duplicate, "
              "Iterate, Fill column and 'Print only the selected rows' work on.\n\n"
              "Selecting: tick the ☐ boxes, or click a row; Ctrl+click adds/removes one row, "
              "Shift+click selects a range, Alt+click selects every row with the same value "
-             "(e.g. all 'SUT 2'; Ctrl+Alt+click adds). Ctrl+A all, Esc none, Space ticks the "
+             "(e.g. all 'SRV 2'; Ctrl+Alt+click adds). Ctrl+A all, Esc none, Space ticks the "
              "current row, Shift+↑/↓ extends, Ctrl+Shift+Home/End selects to the top/bottom.\n\n"
              "Table: double-click a cell to edit (Tab moves on), click a column header to sort. "
              "Orange = switch port used twice, grey = spare / NOT USE.")
@@ -2484,7 +2484,7 @@ class App(tk.Tk):
         q = tk.StringVar()
         ent = ttk.Entry(win, textvariable=q)
         ent.pack(fill="x", padx=10)
-        ttk.Label(win, text="Type to search, e.g. 104b01, DMR, Group 4", style="Hint.TLabel").pack(anchor="w", padx=10)
+        ttk.Label(win, text="Type to search, e.g. Lab A, Cluster 1, Row 3", style="Hint.TLabel").pack(anchor="w", padx=10)
         fr = ttk.Frame(win)
         fr.pack(fill="both", expand=True, padx=10, pady=6)
         lb = tk.Listbox(fr, selectmode="extended", activestyle="none", font=("Segoe UI", 10),
@@ -2644,7 +2644,7 @@ class App(tk.Tk):
         shift, alt = e.state & 0x1, e.state & 0x20000
         col = self.tree.identify_column(e.x)
         if alt and col != "#0":
-            # Alt+click: select every row with the same value in this column (e.g. all "SUT 2")
+            # Alt+click: select every row with the same value in this column (e.g. all "SRV 2")
             ci = int(col[1:]) - 1
             val = str(self.tree.item(iid, "values")[ci]) if ci < len(self.tree.item(iid, "values")) else ""
             same = [k for k in self.tree.get_children()

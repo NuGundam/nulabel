@@ -62,7 +62,7 @@ How to use
          Click / Ctrl+click   one row / add or remove a row
          Shift+click          a range (also on the boxes)
          Alt+click a cell     every row with the same value, e.g. all
-                              "SUT 2" in Note (Ctrl+Alt+click adds them)
+                              "SRV 2" in Note (Ctrl+Alt+click adds them)
          Ctrl+A / Esc         select all / none
          Space / Shift+Space  tick the current row / tick up to it
          Shift+Up/Down        extend; Ctrl+Shift+Home/End to top/bottom

@@ -10,24 +10,24 @@
  },
  "rows": [
   {
-   "Name": "{rack}.SUT1.U01",
-   "Info": "SUT 1 - Asset ______",
-   "Note": "SUT 1"
+   "Name": "{rack}.SRV1.U01",
+   "Info": "SRV 1 - Asset ______",
+   "Note": "SRV 1"
   },
   {
-   "Name": "{rack}.SUT2.U05",
-   "Info": "SUT 2 - Asset ______",
-   "Note": "SUT 2"
+   "Name": "{rack}.SRV2.U05",
+   "Info": "SRV 2 - Asset ______",
+   "Note": "SRV 2"
   },
   {
-   "Name": "{rack}.SUT3.U09",
-   "Info": "SUT 3 - Asset ______",
-   "Note": "SUT 3"
+   "Name": "{rack}.SRV3.U09",
+   "Info": "SRV 3 - Asset ______",
+   "Note": "SRV 3"
   },
   {
-   "Name": "{rack}.SUT4.U13",
-   "Info": "SUT 4 - Asset ______",
-   "Note": "SUT 4"
+   "Name": "{rack}.SRV4.U13",
+   "Info": "SRV 4 - Asset ______",
+   "Note": "SRV 4"
   }
  ]
 }

@@ -11,13 +11,13 @@
  "rows": [
   {
    "Title": "{rack}.PDU1",
-   "Line 2": "FEED A - 208V 30A",
+   "Line 2": "FEED A - ___V ___A",
    "Line 3": "Panel ___ / Breaker ___",
    "Note": "Left PDU"
   },
   {
    "Title": "{rack}.PDU2",
-   "Line 2": "FEED B - 208V 30A",
+   "Line 2": "FEED B - ___V ___A",
    "Line 3": "Panel ___ / Breaker ___",
    "Note": "Right PDU"
   }

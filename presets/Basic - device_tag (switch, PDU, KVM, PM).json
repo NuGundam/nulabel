@@ -21,12 +21,12 @@
   },
   {
    "Name": "{rack}.PDU1",
-   "Info": "Feed A - 208V 30A",
+   "Info": "Feed A - ___V ___A",
    "Note": "PDU 1"
   },
   {
    "Name": "{rack}.PDU2",
-   "Info": "Feed B - 208V 30A",
+   "Info": "Feed B - ___V ___A",
    "Note": "PDU 2"
   },
   {

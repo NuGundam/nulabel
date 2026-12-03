@@ -39,7 +39,7 @@ signed with a code-signing certificate.
 - **Import your files** — the bar at the top brings in rows from an **Excel / CSV** file,
   your own **P-touch template (.lbx)**, or cells **pasted from Excel**.
 - **Tick-box selection** — tick rows (or *Select all*); Shift+click for a range, Ctrl+click
-  to add one, **Alt+click** a cell to grab every row with that value (e.g. all `SUT 2`),
+  to add one, **Alt+click** a cell to grab every row with that value (e.g. all `SRV 2`),
   Ctrl+A / Esc for all / none.
 - **Hover help** — rest the mouse on any button, box or setting for a short explanation.
 - **Any database-linked `.lbx` template** — reads the template's merge fields and shows

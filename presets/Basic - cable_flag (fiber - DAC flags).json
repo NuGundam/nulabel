@@ -11,23 +11,23 @@
  "rows": [
   {
    "From": "{rack}.SW1.49",
-   "To": "{rack}.SUT1.NIC1.P0",
-   "Note": "SUT 1 100G"
+   "To": "{rack}.SRV1.NIC1.P0",
+   "Note": "SRV 1 100G"
   },
   {
    "From": "{rack}.SW1.50",
-   "To": "{rack}.SUT2.NIC1.P0",
-   "Note": "SUT 2 100G"
+   "To": "{rack}.SRV2.NIC1.P0",
+   "Note": "SRV 2 100G"
   },
   {
    "From": "{rack}.SW1.51",
-   "To": "{rack}.SUT3.NIC1.P0",
-   "Note": "SUT 3 100G"
+   "To": "{rack}.SRV3.NIC1.P0",
+   "Note": "SRV 3 100G"
   },
   {
    "From": "{rack}.SW1.52",
-   "To": "{rack}.SUT4.NIC1.P0",
-   "Note": "SUT 4 100G"
+   "To": "{rack}.SRV4.NIC1.P0",
+   "Note": "SRV 4 100G"
   }
  ]
 }
