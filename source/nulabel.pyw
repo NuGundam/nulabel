@@ -42,7 +42,7 @@ else:
     HERE = os.path.dirname(os.path.abspath(__file__))
     if os.path.basename(HERE).lower() == "source":
         HERE = os.path.dirname(HERE)
-VERSION = "1.4.0"  # shown in the window title; keep source/version_info.txt in step
+VERSION = "1.5.0"  # shown in the window title; keep source/version_info.txt in step
 BOX_OFF, BOX_ON = "☐", "☒"   # table tick boxes (ticked = X)
 BOX_SOME = BOX_OFF   # some rows ticked: the "N selected" count says how many
 TABLE_TIP = ("Select all ticks every row shown — untick to clear. Ticked rows are what Delete, Duplicate, "
@@ -270,6 +270,7 @@ TIPS = {
     "Up": "Move the selected rows up (this is also the print order).",
     "Down": "Move the selected rows down (this is also the print order).",
     "Fill column…": "Write a pattern into one column of many rows, e.g. {rack}.SW1.{n} with a counter.",
+    "Replace…": "Find and replace text in the table, e.g. SW1 → SW2 (Ctrl+H). Works on the selected rows or all.",
     "Clear": "Remove all rows (Undo brings them back).",
     "✕": "Clear the search and show all rows again (Esc).",
     # preview / bottom bar
@@ -769,6 +770,38 @@ class LabelRenderer:
                         cv.create_rectangle(bx, y0, bx + (x1 - x0) / n, y1 - 10, fill="black", width=0, tags=tag)
                 cv.create_text((x0 + x1) / 2, y1 - 5, text=val, font=("Segoe UI", 7), tags=tag)
 
+    def smallest_text_pt(self, rec):
+        """Size (pt) of the smallest text on this label after shrink-to-fit. Long text in a
+        small box is shrunk until it fits, which can make it too small to read."""
+        s, smallest = 4.0, 999.0
+        cache = self.__dict__.setdefault("_fit_cache", {})
+        for k, op in enumerate(self.ops):
+            if op["kind"] != "text" or not op["field"] or not op["shrink"]:
+                continue
+            txt = str(rec.get(op["field"], "")).replace("\r\n", "\n").replace("\r", "\n")
+            if not txt.strip():
+                continue
+            if (k, txt) not in cache:
+                ang = (360 - op["angle"]) % 360
+                rot = ang in (90, 270) or op["vertical"]
+                bw, bh = (op["h"] * s, op["w"] * s) if rot else (op["w"] * s, op["h"] * s)
+                lines = txt.split("\n")
+                px = max(1, int(op["size"] * s))
+                fam = op["font"] if op["font"] in self.families() else (
+                    op["font"].split()[0] if op["font"].split()[0] in self.families() else "Segoe UI")
+                while True:
+                    f = self._font(fam, px, op["weight"], op["italic"], op["underline"])
+                    tw = max(f.measure(l) for l in lines)
+                    th = f.metrics("linespace") * len(lines)
+                    if px <= 4 or (tw <= bw * 1.02 and th <= bh * 1.15):
+                        break
+                    px = max(4, int(px * min(0.95, max(0.5, min(bw / max(tw, 1), bh / max(th, 1)) ** 0.5))))
+                if len(cache) > 5000:
+                    cache.clear()
+                cache[(k, txt)] = px / s
+            smallest = min(smallest, cache[(k, txt)])
+        return smallest
+
     def _draw_text(self, cv, op, x0, y0, x1, y1, s, rec, tag):
         txt = str(rec.get(op["field"], "")) if op["field"] else op["text"]
         txt = txt.replace("\r\n", "\n").replace("\r", "\n")
@@ -1162,6 +1195,250 @@ def _devmode(printer, paper_format, tape_pt, length_pt, landscape, cut=None, bas
         _spool.ClosePrinter(h)
 
 
+# ---- what is in the printer right now (Brother PT, USB) and what the print queue is doing ----
+# A USB-connected P-touch answers a status request ("ESC i S") with 32 bytes: the tape
+# width and type that are loaded, the tape / text colour and any error (no cassette,
+# cover open, wrong tape...). Asking prints nothing. Over Bluetooth / network, or with
+# another brand, the tape can't be read and the tool falls back to watching the print job.
+_TAPE_COLORS = {0x01: "white", 0x02: "other colour", 0x03: "clear", 0x04: "red", 0x05: "blue", 0x06: "yellow",
+                0x07: "green", 0x08: "black", 0x09: "clear", 0x20: "matte white", 0x21: "matte clear",
+                0x22: "matte silver", 0x23: "satin gold", 0x24: "satin silver", 0x30: "blue", 0x31: "red",
+                0x40: "fluorescent orange", 0x41: "fluorescent yellow", 0x50: "berry pink", 0x51: "light grey",
+                0x52: "lime green", 0x60: "yellow fabric", 0x61: "pink fabric", 0x62: "blue fabric",
+                0x70: "white heat-shrink tube", 0x90: "white flexible ID", 0x91: "yellow flexible ID",
+                0xF0: "cleaning tape", 0xF1: "stencil tape"}
+_TEXT_COLORS = {0x01: "white", 0x02: "other", 0x04: "red", 0x05: "blue", 0x08: "black", 0x0A: "gold", 0x62: "blue"}
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [("a", wintypes.DWORD), ("b", wintypes.WORD), ("c", wintypes.WORD), ("d", ctypes.c_ubyte * 8)]
+
+
+class _SP_DEVICE_INTERFACE_DATA(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("g", _GUID), ("Flags", wintypes.DWORD), ("Reserved", ctypes.c_void_p)]
+
+
+_USBPRINT = "{28d78fad-5a12-11d1-ae5b-0000f803a8c2}"
+
+
+def _usbprint_devices():
+    """USB printers that are plugged in and switched on: [(device path, port name like 'USB001' or '')]."""
+    import winreg
+    setupapi = ctypes.WinDLL("setupapi", use_last_error=True)
+    guid = _GUID(0x28d78fad, 0x5a12, 0x11d1, (ctypes.c_ubyte * 8)(0xae, 0x5b, 0x00, 0x00, 0xf8, 0x03, 0xa8, 0xc2))
+    setupapi.SetupDiGetClassDevsW.restype = ctypes.c_void_p
+    setupapi.SetupDiGetClassDevsW.argtypes = [ctypes.POINTER(_GUID), wintypes.LPCWSTR, wintypes.HWND, wintypes.DWORD]
+    setupapi.SetupDiEnumDeviceInterfaces.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(_GUID),
+                                                     wintypes.DWORD, ctypes.POINTER(_SP_DEVICE_INTERFACE_DATA)]
+    setupapi.SetupDiGetDeviceInterfaceDetailW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_SP_DEVICE_INTERFACE_DATA),
+                                                          ctypes.c_void_p, wintypes.DWORD,
+                                                          ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+    setupapi.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
+    hs = setupapi.SetupDiGetClassDevsW(ctypes.byref(guid), None, None, 0x12)  # PRESENT | DEVICEINTERFACE
+    if not hs or hs == ctypes.c_void_p(-1).value:
+        return []
+    out, i = [], 0
+    try:
+        while True:
+            did = _SP_DEVICE_INTERFACE_DATA()
+            did.cbSize = ctypes.sizeof(_SP_DEVICE_INTERFACE_DATA)
+            if not setupapi.SetupDiEnumDeviceInterfaces(hs, None, ctypes.byref(guid), i, ctypes.byref(did)):
+                break
+            i += 1
+            need = wintypes.DWORD(0)
+            setupapi.SetupDiGetDeviceInterfaceDetailW(hs, ctypes.byref(did), None, 0, ctypes.byref(need), None)
+            if not need.value:
+                continue
+            buf = ctypes.create_string_buffer(need.value)
+            ctypes.cast(buf, ctypes.POINTER(wintypes.DWORD))[0] = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 6
+            if not setupapi.SetupDiGetDeviceInterfaceDetailW(hs, ctypes.byref(did), buf, need, None, None):
+                continue
+            path = ctypes.wstring_at(ctypes.addressof(buf) + 4)
+            port = ""
+            try:  # the port name Windows gave this device (USB001 ...)
+                key = (r"SYSTEM\CurrentControlSet\Control\DeviceClasses" + "\\" + _USBPRINT + "\\"
+                       + path.replace("\\\\?\\", "##?#").replace("\\", "#") + r"\#\Device Parameters")
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as k:
+                    port = f"{winreg.QueryValueEx(k, 'Base Name')[0]}{int(winreg.QueryValueEx(k, 'Port Number')[0]):03d}"
+            except (OSError, ValueError):
+                pass
+            out.append((path, port))
+    finally:
+        setupapi.SetupDiDestroyDeviceInfoList(hs)
+    return out
+
+
+def _ask_usb_status(path, timeout=2.5):
+    """Send the status request to a USB print device and return its 32-byte answer (or None)."""
+    import threading
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                                wintypes.DWORD, wintypes.HANDLE]
+    k32.WriteFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+                              ctypes.c_void_p]
+    k32.ReadFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+                             ctypes.c_void_p]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    result = []
+
+    def work():
+        h = k32.CreateFileW(path, 0xC0000000, 3, None, 3, 0, None)
+        if not h or h == wintypes.HANDLE(-1).value:
+            return
+        try:
+            data = b"\x00" * 100 + b"\x1b\x40" + b"\x1b\x69\x53"  # clear, initialise, status request
+            n = wintypes.DWORD(0)
+            if not k32.WriteFile(h, data, len(data), ctypes.byref(n), None):
+                return
+            buf = ctypes.create_string_buffer(64)
+            import time
+            for _ in range(8):
+                got = wintypes.DWORD(0)
+                k32.ReadFile(h, buf, 64, ctypes.byref(got), None)
+                if got.value >= 32:
+                    result.append(buf.raw[:32])
+                    return
+                time.sleep(0.2)
+        finally:
+            k32.CloseHandle(h)
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(timeout)
+    return result[0] if result else None
+
+
+def parse_brother_status(b):
+    """The 32-byte P-touch status answer as a dict (None if it isn't one)."""
+    if not b or len(b) < 32 or b[0] != 0x80 or b[1] != 0x20:
+        return None
+    return {"connected": True, "err1": b[8], "err2": b[9], "width": b[10], "media_type": b[11],
+            "tape_color": _TAPE_COLORS.get(b[24], ""), "text_color": _TEXT_COLORS.get(b[25], "")}
+
+
+def brother_status(printer):
+    """What a USB Brother label printer has loaded. Returns
+    None                    can't tell (Bluetooth / network / another brand / busy printing)
+    {"connected": False}    a USB printer that isn't plugged in or is switched off
+    {"connected": True, "width": mm, "media_type", "err1", "err2", "tape_color", "text_color"}"""
+    try:
+        driver, port = printer_info(printer)
+        if not re.match(r"USB\d+", port or "", re.I):
+            return None
+        if not re.search(r"brother|\bPT-|\bQL-|\bTD-", f"{driver} {printer}", re.I):
+            return None
+        devs = _usbprint_devices()
+        mine = [p for p, prt in devs if prt.upper() == port.upper()]
+        if not mine:
+            brother = [p for p, prt in devs if "vid_04f9" in p.lower() and not prt]
+            if len(brother) == 1:
+                mine = brother
+        if not mine:
+            return {"connected": False}
+        return parse_brother_status(_ask_usb_status(mine[0]))
+    except Exception:  # noqa: BLE001 - a status check must never stop printing
+        return None
+
+
+def tape_problem(status, need_mm, printer="The printer"):
+    """(what is wrong, what to do) for a status from brother_status(), or None when it is ready
+    to print labels that need need_mm tape (or the status is unknown)."""
+    need = f"{need_mm:.0f} mm"
+    if not status:
+        return None
+    if not status.get("connected"):
+        return (f"'{printer}' isn't connected or is switched off.",
+                f"Switch the printer on and plug in its USB cable, with a {need} tape cassette loaded.")
+    e1, e2, w, mt = status["err1"], status["err2"], status["width"], status["media_type"]
+    if e2 & 0x10:
+        return ("The printer's cassette cover is open.", f"Close the cover (with a {need} tape cassette inside).")
+    if e1 & 0x01 or w == 0 or mt == 0:
+        return ("There is no tape cassette in the printer (or it isn't seated properly).",
+                f"Insert a {need} tape cassette and close the cover.")
+    if mt == 0xFF:
+        return ("The cassette in the printer isn't a tape this printer can use.",
+                f"Insert a {need} TZe tape cassette and close the cover.")
+    if e1 & 0x02 or e2 & 0x40:
+        return ("The tape cassette is empty, or the tape can't be fed.",
+                f"Replace it with a new {need} cassette (check the tape isn't jammed) and close the cover.")
+    if abs(w - need_mm) > 1.6:
+        return (f"The wrong tape is loaded: the printer has {w} mm tape, but these labels need {need}.",
+                f"Take out the {w} mm cassette, insert a {need} cassette and close the cover.")
+    if e1 & 0x04:
+        return ("The cutter is jammed.", "Switch the printer off, clear the cutter, switch it back on.")
+    if e1 & 0x08:
+        return ("The printer's battery is too low to print.", "Charge it or plug in the power adapter.")
+    if e2 & 0x20:
+        return ("The printer is overheated.", "Wait a minute for it to cool down.")
+    if e1 or e2:
+        return (f"The printer reports an error (code {e1:02X}/{e2:02X}).",
+                "Switch it off and on again, and check the cassette and cover.")
+    return None
+
+
+def tape_summary(status):
+    """'12 mm tape, white with black text' for a ready printer."""
+    c = status.get("tape_color")
+    t = status.get("text_color")
+    extra = f", {c}" + (f" with {t} text" if t else "") if c else ""
+    return f"{status['width']} mm tape{extra}"
+
+
+class _SYSTEMTIME(ctypes.Structure):
+    _fields_ = [(n, wintypes.WORD) for n in ("y", "m", "dow", "d", "h", "mi", "s", "ms")]
+
+
+class _JOB_INFO_1W(ctypes.Structure):
+    _fields_ = [("JobId", wintypes.DWORD), ("pPrinterName", wintypes.LPWSTR), ("pMachineName", wintypes.LPWSTR),
+                ("pUserName", wintypes.LPWSTR), ("pDocument", wintypes.LPWSTR), ("pDatatype", wintypes.LPWSTR),
+                ("pStatus", wintypes.LPWSTR), ("Status", wintypes.DWORD), ("Priority", wintypes.DWORD),
+                ("Position", wintypes.DWORD), ("TotalPages", wintypes.DWORD), ("PagesPrinted", wintypes.DWORD),
+                ("Submitted", _SYSTEMTIME)]
+
+
+_spool.EnumJobsW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                             wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD)]
+_spool.SetJobW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+# job status bits that mean "stuck, someone has to do something"
+JOB_STUCK = 0x1 | 0x2 | 0x20 | 0x40 | 0x200 | 0x400  # paused, error, offline, paper out, blocked, user intervention
+JOB_DELETING = 0x4
+
+
+def print_jobs(printer):
+    """Jobs waiting in a printer's queue: [{"id", "doc", "status" (bits), "text", "pages", "printed"}]."""
+    h = wintypes.HANDLE()
+    if not _spool.OpenPrinterW(printer, ctypes.byref(h), None):
+        return []
+    try:
+        need, count = wintypes.DWORD(0), wintypes.DWORD(0)
+        _spool.EnumJobsW(h, 0, 64, 1, None, 0, ctypes.byref(need), ctypes.byref(count))
+        if not need.value:
+            return []
+        buf = ctypes.create_string_buffer(need.value)
+        if not _spool.EnumJobsW(h, 0, 64, 1, buf, need, ctypes.byref(need), ctypes.byref(count)):
+            return []
+        arr = ctypes.cast(buf, ctypes.POINTER(_JOB_INFO_1W))
+        return [{"id": arr[i].JobId, "doc": arr[i].pDocument or "", "status": arr[i].Status,
+                 "text": arr[i].pStatus or "", "pages": arr[i].TotalPages, "printed": arr[i].PagesPrinted}
+                for i in range(count.value)]
+    except OSError:
+        return []
+    finally:
+        _spool.ClosePrinter(h)
+
+
+def control_job(printer, job_id, what):
+    """what: 'resume', 'restart' or 'delete' a queued print job."""
+    h = wintypes.HANDLE()
+    if not _spool.OpenPrinterW(printer, ctypes.byref(h), None):
+        return False
+    try:
+        return bool(_spool.SetJobW(h, job_id, 0, None, {"resume": 2, "restart": 4, "delete": 5}[what]))
+    finally:
+        _spool.ClosePrinter(h)
+
+
 class GdiLabelPrinter:
     """Prints LabelRenderer layouts, one page per record."""
 
@@ -1183,7 +1460,8 @@ class GdiLabelPrinter:
             self.sx, self.sy = dpix / 72.0, dpiy / 72.0
             self.ox, self.oy = -offx, -offy
             di = _DOCINFOW(ctypes.sizeof(_DOCINFOW), doc_name, output_file, None, 0)
-            if _gdi.StartDocW(hdc, ctypes.byref(di)) <= 0:
+            self.job_id = _gdi.StartDocW(hdc, ctypes.byref(di))
+            if self.job_id <= 0:
                 raise RuntimeError("The print job was cancelled or could not start.")
             try:
                 for i, rec in enumerate(records):
@@ -1438,9 +1716,14 @@ class App(tk.Tk):
         self.refresh_presets()
         if self.tpl:
             self.auto_preset(startup=True)
+        self._restore_session()
         self._refresh_rack_list()
         self._undo.clear()
         self._undo_buttons()
+        self._session_saved = None
+        self.after(20000, self._autosave_tick)
+        self.bind_all("<F1>", lambda e: self.show_shortcuts())
+        self.bind_all("<Control-h>", lambda e: self.replace_dialog())
 
     # ---------------------------------------------------------- layout
     def _build(self):
@@ -1582,6 +1865,11 @@ class App(tk.Tk):
         self.tree.bind("<Shift-space>", lambda e: self._key_toggle(True))
         self.tree.bind("<Control-Shift-Home>", lambda e: self._select_to_edge(0))
         self.tree.bind("<Control-Shift-End>", lambda e: self._select_to_edge(-1))
+        self.tree.bind("<Control-c>", lambda e: self.copy_rows())
+        self.tree.bind("<Control-x>", lambda e: self.copy_rows(cut=True))
+        self.tree.bind("<F2>", lambda e: self._key_edit())
+        self.tree.bind("<Return>", lambda e: self._key_edit())
+        self.tree.bind("<Button-3>", self._row_menu)
         left.rowconfigure(1, weight=1)
         left.columnconfigure(0, weight=1)
         self.empty_hint = ttk.Label(self.tree, style="Hint.TLabel", justify="center",
@@ -1594,7 +1882,7 @@ class App(tk.Tk):
         self.redo_btn = bf.add(ttk.Button(bf, text="↷ Redo", command=self.redo, state="disabled"), gap=14)
         for txt, cmd in (("Add", self.add_row), ("Iterate…", self.iterate_dialog), ("Duplicate", self.dup_rows),
                          ("Delete", self.del_rows), ("Up", lambda: self.move(-1)), ("Down", lambda: self.move(1)),
-                         ("Fill column…", self.fill_dialog), ("Clear", self.clear_rows)):
+                         ("Fill column…", self.fill_dialog), ("Replace…", self.replace_dialog), ("Clear", self.clear_rows)):
             bf.add(ttk.Button(bf, text=txt, command=cmd))
         self._undo, self._redo = [], []
         self.bind_all("<Control-z>", lambda e: self._key_undo(self.undo))
@@ -1957,11 +2245,14 @@ class App(tk.Tk):
         self.update_preview()
 
     def add_row(self):
+        """New empty row below the selected row (at the end when nothing is selected)."""
         self._push()
-        iid = self.tree.insert("", "end", values=[""] * len(self.cols))
+        sel = self.tree.selection()
+        pos = max(self.tree.index(i) for i in sel) + 1 if sel else "end"
+        iid = self.tree.insert("", pos, values=[""] * len(self.cols))
         self.tree.selection_set(iid)
         self.tree.see(iid)
-        self.after(50, lambda: self._open_editor(iid, "#1"))
+        self.after(50, lambda: self.tree.exists(iid) and self._open_editor(iid, "#1"))
 
     def dup_rows(self):
         sel = self.tree.selection()
@@ -1971,6 +2262,148 @@ class App(tk.Tk):
             idx = self.tree.index(iid)
             self.tree.insert("", idx + len(sel), values=self.tree.item(iid, "values"))
         self.update_preview()
+
+    def copy_rows(self, cut=False):
+        """Copy the selected rows (all shown rows if none) as tab-separated text: pastes into
+        Excel, and back into this table with Ctrl+V."""
+        iids = [i for i in self.tree.get_children() if i in set(self.tree.selection())] or list(self.tree.get_children())
+        if not iids:
+            return "break"
+        lines = ["\t".join(str(v) for v in (list(self.tree.item(i, "values")) + [""] * len(self.cols))[:len(self.cols)])
+                 for i in iids]
+        self.clipboard_clear()
+        self.clipboard_append("\n".join(lines))
+        if cut and self.tree.selection():
+            self.del_rows()
+        self.say(f"{'Cut' if cut else 'Copied'} {len(iids)} row(s) — paste into Excel or back here with Ctrl+V.")
+        return "break"
+
+    def _key_edit(self):
+        iid = self.tree.focus() or (self.tree.selection() or [""])[0]
+        if iid and iid in self.tree.get_children():
+            self._open_editor(iid, "#1")
+        return "break"
+
+    def _row_menu(self, e):
+        """Right-click menu for the row(s) under the mouse."""
+        iid = self.tree.identify_row(e.y)
+        col = self.tree.identify_column(e.x)
+        if iid and iid not in self.tree.selection():
+            self.tree.selection_set(iid)
+            self._anchor = iid
+        if iid:
+            self.tree.focus(iid)
+        self.tree.focus_set()
+        n = len(self.tree.selection())
+        p = self.pal
+        m = tk.Menu(self, tearoff=0, background=p["field"], foreground=p["fg"],
+                    activebackground=p["select"], activeforeground=p["selectfg"])
+        rows = "row" if n == 1 else f"{n} rows"
+        if iid and col not in ("", "#0"):
+            ci = int(col[1:]) - 1
+            vals = self.tree.item(iid, "values")
+            val = str(vals[ci]) if ci < len(vals) else ""
+            m.add_command(label="Edit this cell", accelerator="F2", command=lambda: self._open_editor(iid, col))
+            if val:
+                short = val if len(val) <= 24 else val[:23] + "…"
+                same = [k for k in self.tree.get_children()
+                        if ci < len(self.tree.item(k, "values")) and str(self.tree.item(k, "values")[ci]) == val]
+                m.add_command(label=f"Select all rows with '{short}'  ({len(same)})", accelerator="Alt+click",
+                              command=lambda: self.tree.selection_set(same))
+            m.add_separator()
+        m.add_command(label="Add row below" if iid else "Add row", command=self.add_row)
+        if n:
+            m.add_command(label=f"Duplicate {rows}", accelerator="Ctrl+D", command=self.dup_rows)
+            m.add_command(label="Iterate (continue the series)…", accelerator="Ctrl+I", command=self.iterate_dialog)
+            m.add_command(label="Fill column…", command=self.fill_dialog)
+        m.add_command(label="Find and replace…", accelerator="Ctrl+H", command=self.replace_dialog)
+        m.add_separator()
+        if n:
+            m.add_command(label=f"Copy {rows}", accelerator="Ctrl+C", command=self.copy_rows)
+            m.add_command(label=f"Cut {rows}", accelerator="Ctrl+X", command=lambda: self.copy_rows(cut=True))
+        m.add_command(label="Paste rows", accelerator="Ctrl+V", command=self.paste_rows)
+        if n:
+            m.add_separator()
+            m.add_command(label=f"Print only {'this row' if n == 1 else 'these ' + rows}…",
+                          command=lambda: self.print_dialog(only_selected=True))
+            m.add_command(label=f"Delete {rows}", accelerator="Del", command=self.del_rows)
+        try:
+            m.tk_popup(e.x_root, e.y_root)
+        finally:
+            m.grab_release()
+        return "break"
+
+    def replace_dialog(self):
+        """Find and replace text in the table (e.g. SW1 -> SW2, U01 -> U05)."""
+        if not self.tpl:
+            return "break"
+        win = self._toplevel()
+        win.title("Find and replace")
+        win.grab_set()
+        pad = dict(padx=8, pady=4)
+        find, repl = tk.StringVar(), tk.StringVar()
+        col = tk.StringVar(value="All columns")
+        scope = tk.StringVar(value="sel" if len(self.tree.selection()) > 1 else "all")
+        case = tk.BooleanVar(value=False)
+        ttk.Label(win, text="Find:").grid(row=0, column=0, sticky="e", **pad)
+        fe = ttk.Entry(win, textvariable=find, width=30)
+        fe.grid(row=0, column=1, sticky="w", **pad)
+        ttk.Label(win, text="Replace with:").grid(row=1, column=0, sticky="e", **pad)
+        ttk.Entry(win, textvariable=repl, width=30).grid(row=1, column=1, sticky="w", **pad)
+        ttk.Label(win, text="In column:").grid(row=2, column=0, sticky="e", **pad)
+        ttk.Combobox(win, textvariable=col, values=["All columns"] + self.cols, state="readonly", width=24).grid(
+            row=2, column=1, sticky="w", **pad)
+        sf = ttk.Frame(win)
+        sf.grid(row=3, column=0, columnspan=2, sticky="w", **pad)
+        ttk.Radiobutton(sf, text=f"Selected rows ({len(self.tree.selection())})", value="sel", variable=scope).pack(
+            side="left")
+        ttk.Radiobutton(sf, text="All shown rows", value="all", variable=scope).pack(side="left", padx=10)
+        ttk.Checkbutton(win, text="Match case", variable=case).grid(row=4, column=1, sticky="w", **pad)
+        info = ttk.Label(win, text="", style="Hint.TLabel")
+        info.grid(row=5, column=0, columnspan=2, sticky="w", padx=8)
+
+        def plan():
+            f = find.get()
+            if not f:
+                return []
+            rx = re.compile(re.escape(f), 0 if case.get() else re.I)
+            cis = range(len(self.cols)) if col.get() == "All columns" else [self.cols.index(col.get())]
+            rows = list(self.tree.selection()) if scope.get() == "sel" else list(self.tree.get_children())
+            out = []
+            for iid in rows:
+                vals = [str(v) for v in (list(self.tree.item(iid, "values")) + [""] * len(self.cols))[:len(self.cols)]]
+                new = list(vals)
+                for ci in cis:
+                    new[ci] = rx.sub(lambda m: repl.get(), vals[ci])
+                if new != vals:
+                    out.append((iid, new))
+            return out
+
+        def count(*_):
+            info.config(text=f"{len(plan())} row(s) will change." if find.get() else "")
+
+        def ok(*_):
+            changes = plan()
+            if not changes:
+                info.config(text="Nothing found to replace.")
+                return
+            self._push()
+            for iid, new in changes:
+                self.tree.item(iid, values=new)
+            win.destroy()
+            self.update_preview()
+            self.say(f"Replaced '{find.get()}' with '{repl.get()}' in {len(changes)} row(s). Ctrl+Z to undo.")
+
+        for v in (find, repl, col, scope, case):
+            v.trace_add("write", count)
+        bf = ttk.Frame(win)
+        bf.grid(row=6, column=0, columnspan=2, pady=8)
+        ttk.Button(bf, text="Replace all", command=ok).pack(side="left", padx=4)
+        ttk.Button(bf, text="Cancel", command=win.destroy).pack(side="left", padx=4)
+        win.bind("<Return>", ok)
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.after(60, fe.focus_set)
+        return "break"
 
     def del_rows(self):
         if self.tree.selection():
@@ -2639,6 +3072,17 @@ class App(tk.Tk):
         rows = self.rows()
         rk = sum(1 for r in rows if any("{rack" in r.get(f, "") for f in self.tpl.fields))
         extra = f"  •  {rk} row(s) repeat per rack" if rk else "  •  no {rack} used"
+        tiny = 0
+        r = getattr(self, "renderer", None)
+        if r:
+            try:
+                sizes = sorted(r.smallest_text_pt(rec) for rec in recs[:400])
+                typical = sizes[len(sizes) // 2] if sizes else 0  # what this label normally prints at
+                tiny = sum(1 for v in sizes if v < 2.6 or v < typical * 0.6)
+            except Exception:  # noqa: BLE001 - only a hint
+                tiny = 0
+        if tiny:
+            extra += f"  •  ⚠ {tiny} label(s) with long text that prints very small — shorten it"
         self.count_lbl.config(text=f"{len(recs)} labels from {len(rows)} row(s){extra}")
         self._recs = recs
         self._schedule_render()
@@ -2719,7 +3163,75 @@ class App(tk.Tk):
             self._split = self.DEFAULT_SPLIT
         self._split_applied = False
 
+    # ---------------------------------------------------------- continue where you left off
+    def _session(self):
+        return {"template": self.tpl.name if self.tpl else "", "preset": self.preset_var.get(),
+                "settings": {k: v.get() for k, v in self.v.items() if k != "out_dir"},
+                "rack_pick": self.rack_pick.get() if hasattr(self, "rack_pick") else "All racks",
+                "rows": self.rows()}
+
+    def _save_session(self):
+        """Remember the table as it is now, so closing the program (or a crash) loses nothing."""
+        if not self.tpl:
+            return
+        try:
+            data = self._session()
+        except tk.TclError:
+            return
+        if data != getattr(self, "_session_saved", None):
+            save_settings(session=data)
+            self._session_saved = data
+
+    def _autosave_tick(self):
+        self._save_session()
+        self.after(20000, self._autosave_tick)
+
+    def _restore_session(self):
+        """Startup: bring back the table, template and batch settings from the last time."""
+        d = load_settings().get("session")
+        if not d or not d.get("rows") or d.get("template", "") + ".lbx" not in list_templates():
+            return
+        try:
+            if not self.tpl or self.tpl.name != d["template"]:
+                self.tpl_var.set(d["template"])
+                self.load_template(d["template"], keep_rows=False)
+            mine = self._order_presets()
+            if d.get("preset") in mine:
+                self.preset_var.set(d["preset"])
+            for k, var in self.v.items():
+                if k in d.get("settings", {}):
+                    var.set(d["settings"][k])
+            self.set_rows(d["rows"])
+            self._refresh_rack_list()
+            if d.get("rack_pick") in self.rack_cb["values"]:
+                self.rack_pick.set(d["rack_pick"])
+                self._rack_changed()
+            self.say(f"Restored your table from last time ({len(d['rows'])} row(s)). "
+                     "Pick a preset to start from that instead.")
+        except (tk.TclError, KeyError, ValueError, TypeError):
+            pass
+
+    def show_shortcuts(self):
+        messagebox.showinfo("nulabel shortcuts", (
+            "TABLE\n"
+            "Double-click / F2 / Enter\tedit a cell (Tab = next cell)\n"
+            "Right-click\t\tmenu for the row(s)\n"
+            "Ctrl+C / Ctrl+X / Ctrl+V\tcopy / cut / paste rows (works with Excel)\n"
+            "Ctrl+D / Del\t\tduplicate / delete rows\n"
+            "Ctrl+I\t\t\tIterate (continue a series)\n"
+            "Ctrl+H\t\t\tFind and replace\n"
+            "Ctrl+F\t\t\tSearch\n"
+            "Ctrl+Z / Ctrl+Y\t\tUndo / Redo\n\n"
+            "SELECTING\n"
+            "Tick boxes, Ctrl+click\tadd / remove a row\n"
+            "Shift+click\t\ta range\n"
+            "Alt+click a cell\t\tevery row with the same value\n"
+            "Ctrl+A / Esc\t\tall / none\n"
+            "Space, Shift+\u2191/\u2193\ttick the current row / extend\n\n"
+            "F1\t\t\tthis list"))
+
     def _on_close(self):
+        self._save_session()
         try:
             zoomed = self.state() == "zoomed"
             data = {"window_zoomed": zoomed}
@@ -2895,7 +3407,7 @@ class App(tk.Tk):
             return
         self._write_labels(out_dir, base)
 
-    def print_dialog(self):
+    def print_dialog(self, only_selected=False):
         """Print straight to the label printer: every label, cut options, live preview."""
         import base64
         if not self.tpl or not getattr(self, "renderer", None):
@@ -2953,7 +3465,8 @@ class App(tk.Tk):
         pcb = ttk.Combobox(pf, textvariable=pv, values=printers, state="readonly", width=28)
         pcb.pack(side="left", padx=4)
 
-        which = tk.StringVar(value="sel" if recs_sel and st.get("print_which") == "sel" else "all")
+        which = tk.StringVar(value="sel" if recs_sel and (only_selected or st.get("print_which") == "sel")
+                             else "all")
         wf = ttk.LabelFrame(left, text="Labels to print", padding=6)
         wf.pack(fill="x", **pad)
         ttk.Radiobutton(wf, text=f"All labels ({len(recs_all)})", value="all", variable=which,
@@ -3133,9 +3646,32 @@ class App(tk.Tk):
                     save_settings(cut=cutd)
                 load_cut_defaults()
 
+        # ---- what is in the printer right now
+        tf = ttk.LabelFrame(left, text=f"Tape in the printer — these labels need {tape_mm:.0f} mm", padding=6)
+        tf.pack(fill="x", **pad)
+        tape_lbl = ttk.Label(tf, text="Checking…", wraplength=330, justify="left")
+        tape_lbl.pack(anchor="w")
+        ttk.Button(tf, text="Check again", command=lambda: check_tape()).pack(anchor="w", pady=(4, 0))
+
+        def check_tape():
+            """Ask the printer which cassette is loaded. Returns (what is wrong, what to do) or None."""
+            printer = pv.get()
+            tape_lbl.config(text="Checking…", style="TLabel")
+            win.update_idletasks()
+            status = brother_status(printer)
+            problem = tape_problem(status, tape_mm, printer)
+            if problem:
+                tape_lbl.config(text=f"✖ {problem[0]}\n→ {problem[1]} Then click Check again.", style="Err.TLabel")
+            elif status:
+                tape_lbl.config(text=f"✔ Ready: {tape_summary(status)} is loaded.", style="Ok.TLabel")
+            else:
+                tape_lbl.config(style="Hint.TLabel", text=(
+                    f"Can't read the tape from this printer (it is connected by Bluetooth or the network, or isn't "
+                    f"a Brother P-touch). Make sure {tape_mm:.0f} mm tape is loaded."))
+            return problem
+
         ttk.Label(left, style="Hint.TLabel", justify="left", wraplength=340, text=(
-            f"Load {tape_mm:.0f} mm tape. Copies per label: {self.v['copies'].get()} (set in the main window).")).pack(
-            anchor="w", pady=(6, 2))
+            f"Copies per label: {self.v['copies'].get()} (set in the main window).")).pack(anchor="w", pady=(6, 2))
         bar = ttk.Progressbar(left, mode="determinate")
         bar.pack(fill="x", pady=(6, 2))
         info = ttk.Label(left, text="")
@@ -3249,8 +3785,13 @@ class App(tk.Tk):
                                    text=f"… {len(recs) - LIMIT} more label(s) not shown in the preview")
             fulls = sum(1 for i in range(len(recs)) if (c["auto"] and (i + 1) % c["every"] == 0 and i < len(recs) - 1))
             pieces = fulls + (0 if (c["chain"] and not c["trim"]) else 1) if (c["auto"] or c["trim"] or not c["chain"]) else 1
-            prev_info.config(text=f"{len(recs)} label(s)  •  about {pieces} cut piece(s)"
-                                  if state["supported"] else f"{len(recs)} label(s)  •  cutting set by the printer")
+            metres = len(recs) * len_mm / 1000 + 0.025  # + the lead-in the printer feeds first
+            tape_txt = (f"  •  about {metres:.1f} m of tape" if metres >= 1 else f"  •  about {metres * 100:.0f} cm of tape")
+            if metres > 8:
+                tape_txt += f" — more than one 8 m cassette ({metres / 8:.1f})"
+            prev_info.config(text=(f"{len(recs)} label(s)  •  about {pieces} cut piece(s)"
+                                   if state["supported"] else f"{len(recs)} label(s)  •  cutting set by the printer")
+                                  + tape_txt)
             bb = canvas.bbox("all")
             if bb:
                 canvas.configure(scrollregion=(0, 0, bb[2] + 30, bb[3] + 30))
@@ -3262,6 +3803,31 @@ class App(tk.Tk):
             recs = recs_all if which.get() == "all" else recs_sel
             printer = pv.get()
             c = cut_now()
+            # 1. earlier jobs stuck in the queue would hold this one back
+            stuck = [j for j in print_jobs(printer) if j["status"] & JOB_STUCK]
+            if stuck:
+                names = ", ".join(f"'{j['doc']}'" for j in stuck[:3]) + ("…" if len(stuck) > 3 else "")
+                ans = messagebox.askyesnocancel(
+                    "Earlier print job is stuck",
+                    f"{len(stuck)} earlier print job(s) are stuck in '{printer}' ({names}).\n"
+                    "New labels won't print until they are gone.\n\n"
+                    "Yes = cancel the stuck job(s) and print these labels\n"
+                    "No = leave them and print anyway", parent=win)
+                if ans is None:
+                    return
+                if ans:
+                    for j in stuck:
+                        control_job(printer, j["id"], "delete")
+                    win.after(1500)
+            # 2. the right cassette must be loaded: say exactly what is wrong and what is needed
+            while True:
+                problem = check_tape()
+                if not problem:
+                    break
+                if not messagebox.askretrycancel(
+                        "Can't print yet", f"{problem[0]}\n\nTo continue: {problem[1]}\n\n"
+                        "Click Retry when that is done, or Cancel to stop.", parent=win, icon="warning"):
+                    return
             if not messagebox.askyesno("Print labels", f"Print {len(recs)} label(s) on '{printer}'?", parent=win):
                 return
             save_settings(printer=printer, print_which=which.get())
@@ -3277,17 +3843,19 @@ class App(tk.Tk):
                 win.update()
 
             doc = self.v["base_name"].get() or "Labels"
+            gp = GdiLabelPrinter(r)
             try:
-                done = GdiLabelPrinter(r).print_records(printer, recs, doc_name=doc, progress=step,
-                                                        cut=c if state["supported"] else None,
-                                                        base=saved_base(printer))
+                done = gp.print_records(printer, recs, doc_name=doc, progress=step,
+                                        cut=c if state["supported"] else None, base=saved_base(printer))
             except Exception as ex:  # noqa: BLE001
                 go_btn.state(["!disabled"])
-                messagebox.showerror("Print", f"Printing failed:\n{ex}", parent=win)
+                problem = tape_problem(brother_status(printer), tape_mm, printer)
+                messagebox.showerror("Print", (f"{problem[0]}\n\nTo continue: {problem[1]}" if problem
+                                               else f"Printing failed:\n{ex}"), parent=win)
                 return
             win.destroy()
-            self.say(f"Sent {done} label(s) to {printer}.")
-            self.after(4000, lambda: self._check_print_job(printer, doc, tape_mm))
+            self.say(f"Sent {done} label(s) to {printer} — printing…")
+            self._watch_print_job(printer, getattr(gp, "job_id", 0), doc, tape_mm, done)
 
         win.bind("<Escape>", lambda e: win.destroy())
         attach_tips(win, {pcb: "Which printer to use. Brother label printers are listed first; your choice is "
@@ -3299,26 +3867,64 @@ class App(tk.Tk):
         load_cut_defaults()
         win.after(60, redraw)
         win.after(30, go_btn.focus_force)
+        win.after(250, check_tape)
+        pcb.bind("<<ComboboxSelected>>", lambda e: win.after(50, check_tape), add="+")
 
-    def _check_print_job(self, printer, doc, tape_mm):
-        """A few seconds after sending: if the job is stuck in error (most often the wrong
-        tape width is loaded), say so instead of leaving it paused in the queue."""
-        import subprocess
-        try:
-            ps = ("Get-PrintJob -PrinterName '{0}' | Where-Object {{ $_.DocumentName -eq '{1}' }} | "
-                  "ForEach-Object {{ $_.JobStatus.ToString() }}").format(printer.replace("'", "''"), doc.replace("'", "''"))
-            out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True,
-                                 timeout=15, creationflags=0x08000000).stdout  # CREATE_NO_WINDOW
-        except (OSError, subprocess.SubprocessError):
+    def _watch_print_job(self, printer, job_id, doc, tape_mm, n_labels, started=None, seen=False):
+        """Follow the print job until it has left the queue. If the printer stops it (wrong or
+        empty cassette, cover open, switched off...) say what is wrong and what is needed."""
+        import time
+        started = started or time.time()
+        jobs = print_jobs(printer)
+        job = next((j for j in jobs if j["id"] == job_id), None) if job_id else \
+            next((j for j in jobs if j["doc"] == doc), None)
+        if job is None:
+            if seen or time.time() - started > 3:
+                self.say(f"Printed {n_labels} label(s) on {printer}.")
+                return
+        elif job["status"] & JOB_STUCK and not job["status"] & JOB_DELETING:
+            self._print_problem(printer, job, doc, tape_mm, n_labels, started)
             return
-        if "Error" in out or "Paused" in out:
-            self.say(f"The printer reported a problem — check it has {tape_mm:.0f} mm tape loaded.", ok=False)
-            messagebox.showwarning(
-                "Printer problem",
-                f"'{printer}' paused the job with an error.\n\n"
-                f"Most often the tape loaded is not the {tape_mm:.0f} mm tape these labels need, or the "
-                "cover is open / tape has run out.\n\nFix it, then click Resume in the Brother status "
-                "window (or Cancel there and print again).")
+        if time.time() - started > max(180, n_labels * 30):
+            return  # very long job: stop watching quietly
+        self.after(1500, lambda: self._watch_print_job(printer, job_id, doc, tape_mm, n_labels, started,
+                                                       seen or job is not None))
+
+    def _print_problem(self, printer, job, doc, tape_mm, n_labels, started):
+        """The printer stopped the job: explain it and offer to continue or cancel."""
+        problem = tape_problem(brother_status(printer), tape_mm, printer)
+        if problem:
+            what, fix = problem
+        else:
+            what = f"'{printer}' stopped the print job" + (f" ({job['text']})." if job["text"] else ".")
+            fix = (f"Check that a {tape_mm:.0f} mm tape cassette is loaded and not empty, the cover is closed "
+                   "and the printer is switched on.")
+        self.say(f"Printing stopped: {what}", ok=False)
+        printed = f"\n\n{job['printed']} of {job['pages']} label(s) were sent before it stopped." \
+            if job.get("pages") and job.get("printed") else ""
+        ans = messagebox.askyesnocancel(
+            "Printing stopped",
+            f"{what}\n\nTo continue: {fix}{printed}\n\n"
+            "Yes = that's fixed, try again (the job starts over from its first label)\n"
+            "No = cancel this print job\n"
+            "Cancel = leave it in the printer's queue", icon="warning")
+        if ans is None:
+            return
+        if ans:
+            still = tape_problem(brother_status(printer), tape_mm, printer)
+            if still:
+                self.after(100, lambda: self._print_problem(printer, job, doc, tape_mm, n_labels, started))
+                return
+            control_job(printer, job["id"], "resume")
+            control_job(printer, job["id"], "restart")
+            self.say("Trying again…")
+            import time
+            self.after(4000, lambda: self._watch_print_job(printer, job["id"], doc, tape_mm, n_labels, time.time(),
+                                                           True))
+        else:
+            control_job(printer, job["id"], "delete")
+            self.say("Print job cancelled. Print again when the printer is ready "
+                     "(tick the rows that are still missing and choose 'Only the selected rows').", ok=False)
 
     def save_labels_as(self):
         """Pick the file name and folder for the label file yourself."""

@@ -53,6 +53,14 @@ signed with a code-signing certificate.
   label, with auto cut (every N), half cut, chain printing and trim. Tape size is
   matched to each printer. Cut options are built in for the PT-P910BT; other models
   learn them once with **Teach cut settings…** (saved in `printer_profiles\`).
+- **Tape check before printing** — on a USB-connected P-touch the Print window reads the
+  cassette from the printer and says exactly what is wrong and what is needed ("the printer
+  has 12 mm tape, but these labels need 36 mm…", no cassette, cover open, empty tape,
+  switched off). The print job is then followed, and a job the printer stops part-way can be
+  retried or cancelled from a clear message. The preview shows how much tape the job needs.
+- **Editing comfort** — right-click menu, copy / cut / paste rows (also with Excel), find and
+  replace (Ctrl+H), F2 / Enter to edit, F1 for all shortcuts; the table is restored when the
+  program is reopened; a warning when long text prints much smaller than the rest.
 - Or **Generate** a `.lbx` + `_DATABASE_*.csv` for P-touch Editor (CSV opens on any PC —
   `.xlsx` needs Microsoft's 32-bit Access Runtime).
 - Presets (a *Basic* starter per template), Iterate (continue numbering, incl. racks),

@@ -46,6 +46,17 @@ How to use
          keep the port and only change the rack). Rows with {rack} become
          fixed racks from the start rack you choose (R01, R02, R03 ...).
      Undo / Redo (Ctrl+Z / Ctrl+Y) cover every change to the table.
+     Right-click a row for a menu: edit, add a row below, duplicate, iterate,
+       fill, find and replace, copy / cut / paste, print only those rows, delete.
+     Ctrl+C / Ctrl+X / Ctrl+V copy, cut and paste rows (also to and from Excel).
+     Replace… (Ctrl+H) finds and replaces text, e.g. SW1 -> SW2, in the
+       selected rows or all rows, in one column or all.
+     F2 or Enter edits the current row; Add puts the new row below the
+       selected one. F1 lists every shortcut.
+     The table is remembered: close the program and it comes back as you
+       left it (template, rows and batch settings).
+     If long text has to be shrunk far below the label's normal size, the
+       line above the preview warns how many labels are affected.
      Selecting rows: tick the box at the left of a row (the box in the
        header, or "Select all", ticks every row shown). Hotkeys:
          Click / Ctrl+click   one row / add or remove a row
@@ -109,6 +120,23 @@ How to use
      recent label files (newest first) to open an older version, Browse…
      for any .lbx, and "Open with" to pick which P-touch Editor opens them
      (Windows default, an installed version, or any program you choose).
+  Tape and printer checks (USB-connected Brother P-touch)
+     The Print window reads the cassette from the printer and shows it:
+       "Ready: 12 mm tape, white with black text is loaded", or what is
+       wrong and what to do, for example
+       "The wrong tape is loaded: the printer has 12 mm tape, but these
+        labels need 36 mm. Take out the 12 mm cassette, insert a 36 mm
+        cassette and close the cover."
+     It also reports: no cassette, cover open, empty or jammed tape, cutter
+     jam, low battery, and a printer that is switched off or unplugged.
+     Print won't start until it is fixed (Retry re-checks), so no job gets
+     stuck. Jobs already stuck in the queue can be cleared from the same place.
+     After printing, the job is followed until it has left the printer. If the
+     printer stops it part-way (tape ran out, cover opened...) a message says
+     why, what is needed, and lets you try again or cancel the job.
+     The preview header shows how much tape the job needs (a cassette is 8 m).
+     Over Bluetooth or the network the cassette can't be read; the tool then
+     only reminds you which tape to load and still watches the print job.
   Save preset… saves the table + batch settings under a name. If the name
   already exists it asks before replacing it, and the saved preset becomes
   the one that loads next time you pick that template.
