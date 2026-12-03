@@ -1558,6 +1558,83 @@ def control_job(printer, job_id, what):
         _spool.ClosePrinter(h)
 
 
+# ---- the Brother driver's own progress popup ("Brother PT-P910BT  4 / 4  100 %  Resume  Cancel"), shown by its
+# status monitor (bsp…m.exe in the spooler's driver folder) for every job. nulabel shows its own progress, so it
+# makes that popup invisible while it prints (without moving or closing it), reads its page count to follow the
+# real progress, and makes it visible again if the printer stops with an error.
+_WNDENUM = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+_user32.EnumWindows.argtypes = [_WNDENUM, wintypes.LPARAM]
+_user32.EnumChildWindows.argtypes = [wintypes.HWND, _WNDENUM, wintypes.LPARAM]
+_user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+_user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+_user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+_user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+_user32.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_ubyte, wintypes.DWORD]
+_user32.IsWindow.argtypes = [wintypes.HWND]
+
+
+def _win_text(hwnd):
+    buf = ctypes.create_unicode_buffer(256)
+    _user32.GetWindowTextW(hwnd, buf, 256)
+    return buf.value
+
+
+def _win_exe(hwnd):
+    pid = wintypes.DWORD()
+    _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        n = wintypes.DWORD(1024)
+        return buf.value if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)) else ""
+    finally:
+        k32.CloseHandle(h)
+
+
+def driver_popups(printer, any_process=False):
+    """Top-level windows of the printer driver's progress popup for this printer."""
+    found = []
+
+    def cb(hwnd, _):
+        if _win_text(hwnd) == printer and (any_process or "\\spool\\drivers\\" in _win_exe(hwnd).lower()):
+            found.append(hwnd)
+        return True
+    _user32.EnumWindows(_WNDENUM(cb), 0)
+    return found
+
+
+def driver_popup_progress(hwnd):
+    """(page, pages, percent) read from the popup's text, or None."""
+    texts = []
+
+    def cb(child, _):
+        texts.append(_win_text(child))
+        return True
+    _user32.EnumChildWindows(hwnd, _WNDENUM(cb), 0)
+    joined = "  ".join(texts)
+    m = re.search(r"(\d+)\s*/\s*(\d+)", joined)
+    if not m:
+        return None
+    p = re.search(r"(\d+)\s*%", joined)
+    return int(m.group(1)), int(m.group(2)), int(p.group(1)) if p else None
+
+
+def set_popup_visible(hwnd, visible):
+    """Fade a window fully out (and let clicks pass through it) or back in. It stays open and in place."""
+    if not _user32.IsWindow(hwnd):
+        return
+    ex = _user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
+    if visible:
+        _user32.SetLayeredWindowAttributes(hwnd, 0, 255, 2)  # LWA_ALPHA
+        _user32.SetWindowLongW(hwnd, -20, ex & ~0x20)  # clicks reach it again
+    else:
+        _user32.SetWindowLongW(hwnd, -20, ex | 0x80000 | 0x20)  # WS_EX_LAYERED | WS_EX_TRANSPARENT
+        _user32.SetLayeredWindowAttributes(hwnd, 0, 0, 2)
+
+
 class GdiLabelPrinter:
     """Prints LabelRenderer layouts, one page per record."""
 
@@ -4008,7 +4085,12 @@ class App(tk.Tk):
             per = len_mm / 45.0 + (0.9 if cuts else 0.25)
             lead = 1.5  # the printer feeds some tape and warms up before the first label
             t = {"t0": time.time(), "seen": False, "gone": False, "shown": 0, "fades": {}, "frame": 0,
-                 "closing": False, "after": []}
+                 "closing": False, "after": [], "popups": set(), "drv": None}
+
+            def show_popups():
+                """Give the driver's own progress popup back (it has Resume / Cancel for printer errors)."""
+                for h in t["popups"]:
+                    set_popup_visible(h, True)
 
             def later(ms, fn):
                 t["after"].append(win.after(ms, fn))
@@ -4040,6 +4122,7 @@ class App(tk.Tk):
                 job = next((j for j in jobs if j["id"] == job_id), None) if job_id else \
                     next((j for j in jobs if j["doc"] == doc), None)
                 t["closing"] = True
+                show_popups()
                 finish()
                 if job is not None:
                     control_job(printer, job["id"], "delete")
@@ -4058,6 +4141,7 @@ class App(tk.Tk):
                 stop_timers()
                 done_all = t["closing"]
                 t["closing"] = True
+                show_popups()
                 win.destroy()
                 if not done_all:
                     self._watch_print_job(printer, job_id, doc, tape_mm, n, t["t0"], t["seen"])
@@ -4087,6 +4171,7 @@ class App(tk.Tk):
                     t["seen"] = True
                     if job["status"] & JOB_STUCK and not job["status"] & JOB_DELETING:
                         t["closing"] = True
+                        show_popups()
                         finish()
                         self._print_problem(printer, job, doc, tape_mm, n, t["t0"])
                         return
@@ -4102,8 +4187,21 @@ class App(tk.Tk):
                 if not win.winfo_exists() or (t["closing"] and not t["fades"] and t["shown"] < n):
                     return
                 t["frame"] += 1
+                # the driver's own popup: hide it, and read how far the printer really is
+                for h in driver_popups(printer):
+                    if h not in t["popups"]:
+                        set_popup_visible(h, False)
+                        t["popups"].add(h)
+                    pr = driver_popup_progress(h)
+                    if pr and pr[1]:
+                        page, pages, pct = pr
+                        got = pages if (pct or 0) >= 100 else page - 1
+                        t["drv"] = max(t["drv"] or 0, min(n, round(got * n / pages)))
                 est = int(max(0.0, time.time() - t["t0"] - lead) / per)
-                target = min(n, est) if t["gone"] else min(n - 1, est)
+                if t["drv"] is not None:  # the printer says how far it is; the estimate only helps at the end
+                    target = min(n, max(t["drv"], est)) if t["gone"] else min(n - 1, t["drv"])
+                else:
+                    target = min(n, est) if t["gone"] else min(n - 1, est)
                 while t["shown"] < target:  # labels finished since the last frame start fading
                     start_fade(t["shown"])
                     t["shown"] += 1
