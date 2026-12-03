@@ -299,6 +299,59 @@ TIPS = {
 }
 
 
+class FlowBar(tk.Canvas):
+    """Light-blue progress bar with stripes flowing to the right. Takes
+    configure(maximum=..., value=...) like ttk.Progressbar; the fill glides to the new value."""
+    FILL, SHINE = "#7cc4ff", "#b6dfff"
+
+    def __init__(self, master, track="#d9d9d9", height=14, **kw):
+        super().__init__(master, height=height, background=track, highlightthickness=0, bd=0, **kw)
+        self._max, self._val, self._shown, self._off = 1.0, 0.0, 0.0, 0.0
+        self._job = self.after(40, self._tick)
+
+    def configure(self, cnf=None, **kw):
+        if "maximum" in kw:
+            self._max = max(1e-9, float(kw.pop("maximum")))
+        if "value" in kw:
+            self._val = float(kw.pop("value"))
+            if self._val == 0:
+                self._shown = 0.0
+        if cnf or kw:
+            return super().configure(cnf, **kw)
+
+    config = configure
+
+    def _tick(self):
+        try:
+            w = self.winfo_width()
+        except tk.TclError:
+            return
+        target = w * max(0.0, min(1.0, self._val / self._max))
+        self._shown += (target - self._shown) * 0.25
+        self._off = (self._off + 1.2) % 18
+        self._draw(w, self.winfo_height())
+        self._job = self.after(40, self._tick)
+
+    def _draw(self, w, h):
+        self.delete("all")
+        x1 = self._shown
+        if x1 < 1:
+            return
+        self.create_rectangle(0, 0, x1, h, fill=self.FILL, width=0)
+        x = -h - 18 + self._off
+        while x < x1:  # slanted stripes, moved a little each frame
+            self.create_polygon(x, h, x + 7, h, x + 7 + h, 0, x + h, 0, fill=self.SHINE, width=0)
+            x += 18
+        self.create_rectangle(x1, 0, w + 2, h, fill=self.cget("background"), width=0)  # clip at the fill edge
+
+    def destroy(self):
+        try:
+            self.after_cancel(self._job)
+        except tk.TclError:
+            pass
+        super().destroy()
+
+
 class ComboItemTip:
     """Dropdown lists (ttk.Combobox) cut long entries off at the box width. Hovering an
     entry that doesn't fit shows its full text in a small box next to it."""
@@ -3738,7 +3791,7 @@ class App(tk.Tk):
 
         ttk.Label(left, style="Hint.TLabel", justify="left", wraplength=340, text=(
             f"Copies per label: {self.v['copies'].get()} (set in the main window).")).pack(anchor="w", pady=(6, 2))
-        bar = ttk.Progressbar(left, mode="determinate")
+        bar = FlowBar(left, track=self.pal["canvas"])
         bar.pack(fill="x", pady=(6, 2))
         info = ttk.Label(left, text="")
         info.pack(anchor="w")
