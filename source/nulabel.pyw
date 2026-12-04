@@ -3176,9 +3176,7 @@ class App(tk.Tk):
         win.grab_set()
         win.resizable(False, False)
         pad = dict(padx=8, pady=4)
-        first = [str(v) for v in self.tree.item(sel[0], "values")] or [""]
-        ttk.Label(win, text=f"Continue the series from {len(sel)} selected row(s).\n"
-                            f"Example: {first[0]}  ->  {bump_number(first[0], len(sel))}",
+        ttk.Label(win, text=f"Continue the series from {len(sel)} selected row(s).",
                   justify="left").grid(row=0, column=0, columnspan=4, sticky="w", **pad)
         count = tk.StringVar(value=getattr(self, "_iter_count", "1"))
         step = tk.StringVar(value=str(len(sel)))
@@ -3223,26 +3221,27 @@ class App(tk.Tk):
                 row=2, column=0, columnspan=3, sticky="w", padx=4, pady=(4, 0))
             ttk.Entry(rf, textvariable=rstart, width=6).grid(row=2, column=3, sticky="w", pady=(4, 0))
 
-        def ok(*_):
+        nf = len(self.tpl.fields)
+        originals = [(iid, (list(self.tree.item(iid, "values")) + [""] * len(self.cols))[:len(self.cols)])
+                     for iid in sel]
+
+        def plan():
+            """What Iterate would do with the boxes as they are now: (first block as it ends up,
+            the new rows as (block number, values)). Raises ValueError with a message for bad input."""
             try:
                 n, st = int(count.get()), int(step.get())
             except ValueError:
-                messagebox.showerror("Iterate", "Copies and step must be whole numbers.", parent=win)
-                return
+                raise ValueError("Copies and step must be whole numbers.")
+            if n < 1:
+                raise ValueError("New copies must be 1 or more.")
             do_rack = rack_on.get()
             try:
                 rs = int(rstep.get()) if do_rack else 0
                 start_n = int(rstart.get()) if do_rack and uses_ph else 0
             except ValueError:
-                messagebox.showerror("Iterate", "Rack step and start rack must be whole numbers.", parent=win)
-                return
+                raise ValueError("Rack step and start rack must be whole numbers.")
             width = max(2, len(rstart.get().strip()))
-            cols = [c for c in self.tpl.fields if checks[c].get()]
-            self._iter_count = count.get()
-            self._iter_cols = dict(getattr(self, "_iter_cols", {}), **{self.tpl.name: cols})
-            self._iter_rack, self._iter_rstep = do_rack, rstep.get()
-            self._push()
-            idxs = [self.cols.index(c) for c in cols]
+            idxs = [self.cols.index(c) for c in self.tpl.fields if checks[c].get()]
 
             def fix_rack(v, k):
                 """Rack k steps on from the start: placeholder -> fixed rack, or bump R01."""
@@ -3251,13 +3250,11 @@ class App(tk.Tk):
                     return resolve_rack(v, num, prefix)
                 return bump_rack(v, rs * k, prefix) if k else v
 
-            originals = [(iid, (list(self.tree.item(iid, "values")) + [""] * len(self.cols))[:len(self.cols)])
-                         for iid in sel]
-            if do_rack and uses_ph:  # first block becomes the start rack
-                for iid, vals in originals:
-                    self.tree.item(iid, values=[fix_rack(str(v), 0) if i < len(self.tpl.fields) else v
-                                                for i, v in enumerate(vals)])
-            pos = self.tree.index(sel[-1]) + 1
+            first_block = []
+            for iid, vals in originals:
+                if do_rack and uses_ph:  # first block becomes the start rack
+                    vals = [fix_rack(str(v), 0) if i < nf else v for i, v in enumerate(vals)]
+                first_block.append((iid, list(vals)))
             new = []
             for r in range(1, n + 1):
                 for iid, base in originals:
@@ -3265,10 +3262,75 @@ class App(tk.Tk):
                     for ci in idxs:
                         vals[ci] = bump_number(str(vals[ci]), st * r)
                     if do_rack:
-                        for ci in range(len(self.tpl.fields)):
+                        for ci in range(nf):
                             vals[ci] = fix_rack(str(vals[ci]), r)
-                    new.append(self.tree.insert("", pos, values=vals))
-                    pos += 1
+                    new.append((r, vals))
+            return first_block, new
+
+        # ---- preview of the result
+        pf = ttk.LabelFrame(win, text="Preview", padding=6)
+        pf.grid(row=5, column=0, columnspan=4, sticky="ew", **pad)
+        pcols = ("#",) + tuple(f"c{i}" for i in range(nf))
+        pv = ttk.Treeview(pf, columns=pcols, show="headings", height=7, selectmode="none")
+        pv.heading("#", text="")
+        pv.column("#", width=44, anchor="center", stretch=False)
+        for i, c in enumerate(self.tpl.fields):
+            pv.heading(f"c{i}", text=c)
+            pv.column(f"c{i}", width=max(70, min(160, 300 // max(1, nf))), anchor="w")
+        pys = ttk.Scrollbar(pf, orient="vertical", command=pv.yview)
+        pv.configure(yscrollcommand=pys.set)
+        pv.grid(row=0, column=0, sticky="nsew")
+        pys.grid(row=0, column=1, sticky="ns")
+        if nf > 4:
+            pxs = ttk.Scrollbar(pf, orient="horizontal", command=pv.xview)
+            pv.configure(xscrollcommand=pxs.set)
+            pxs.grid(row=1, column=0, sticky="ew")
+        pv.tag_configure("now", foreground=self.pal["hint"])
+        pv.tag_configure("new", foreground=self.pal["ok"])
+        pv.tag_configure("chg", foreground=self.pal["select"])
+        pinfo = ttk.Label(win, text="", style="Hint.TLabel")
+        pinfo.grid(row=6, column=0, columnspan=4, sticky="w", padx=8)
+        SHOW = 300
+
+        def refresh(*_):
+            if not win.winfo_exists():
+                return
+            pv.delete(*pv.get_children())
+            try:
+                first_block, new = plan()
+            except ValueError as e:
+                pinfo.config(text=str(e), style="Err.TLabel")
+                add_btn.state(["disabled"])
+                return
+            add_btn.state(["!disabled"])
+            for (iid, vals), (_, before) in zip(first_block, originals):
+                changed = vals[:nf] != list(before)[:nf]
+                pv.insert("", "end", values=["now"] + [str(v) for v in vals[:nf]],
+                          tags=("chg" if changed else "now",))
+            for r, vals in new[:SHOW]:
+                pv.insert("", "end", values=[f"+{r}"] + [str(v) for v in vals[:nf]], tags=("new",))
+            more = f" (showing the first {SHOW})" if len(new) > SHOW else ""
+            pinfo.config(text=f"Adds {len(new)} row(s) after the selection{more}.", style="Hint.TLabel")
+
+        def ok(*_):
+            try:
+                first_block, new_rows = plan()
+            except ValueError as e:
+                messagebox.showerror("Iterate", str(e), parent=win)
+                return
+            cols = [c for c in self.tpl.fields if checks[c].get()]
+            self._iter_count = count.get()
+            self._iter_cols = dict(getattr(self, "_iter_cols", {}), **{self.tpl.name: cols})
+            self._iter_rack, self._iter_rstep = rack_on.get(), rstep.get()
+            self._push()
+            for (iid, vals), (_, before) in zip(first_block, originals):
+                if vals != before:
+                    self.tree.item(iid, values=vals)
+            pos = self.tree.index(sel[-1]) + 1
+            new = []
+            for _, vals in new_rows:
+                new.append(self.tree.insert("", pos, values=vals))
+                pos += 1
             win.destroy()
             self.tree.selection_set(new)
             self.tree.see(new[-1])
@@ -3276,7 +3338,11 @@ class App(tk.Tk):
             self.say(f"Added {len(new)} row(s). Ctrl+Z to undo.")
 
         win.bind("<Return>", ok)
-        ttk.Button(win, text="Add rows", command=ok).grid(row=5, column=0, columnspan=4, pady=8)
+        add_btn = ttk.Button(win, text="Add rows", command=ok)
+        add_btn.grid(row=7, column=0, columnspan=4, pady=8)
+        for var in [count, step, rack_on, rstep, rstart] + list(checks.values()):
+            var.trace_add("write", refresh)
+        refresh()
         attach_tips(win, {ce: "How many new copies of the selected block to add.",
                           cf: "Columns whose last number counts up (others are copied as they are)."})
         ce.focus_set()
