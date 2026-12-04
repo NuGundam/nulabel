@@ -1658,6 +1658,9 @@ def driver_popups(printer, any_process=False):
     return found
 
 
+_PROGRESS_SEEN = {}
+
+
 def driver_popup_progress(hwnd):
     """(page, pages, percent) read from the popup's text, or None."""
     texts = []
@@ -1666,7 +1669,16 @@ def driver_popup_progress(hwnd):
         texts.append(_win_text(child))
         return True
     _user32.EnumChildWindows(hwnd, _WNDENUM(cb), 0)
-    joined = "  ".join(texts)
+    joined = "  ".join(t for t in texts if t)
+    if _PROGRESS_SEEN.get(hwnd) != joined and _PROGRESS_SEEN.get("lines", 0) < 300:
+        _PROGRESS_SEEN[hwnd] = joined
+        _PROGRESS_SEEN["lines"] = _PROGRESS_SEEN.get("lines", 0) + 1
+        try:
+            import time
+            with open(os.path.join(HERE, "printer_popup.log"), "a", encoding="utf-8") as fh:
+                fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  text  hwnd={hwnd} {joined[:200]!r}\n")
+        except OSError:
+            pass
     m = re.search(r"(\d+)\s*/\s*(\d+)", joined)
     if not m:
         return None
@@ -4027,21 +4039,22 @@ class App(tk.Tk):
             sw.pack(side="left")
             tk.Label(legend, text=text, fg=color, bg=self.pal["bg"], font=("Segoe UI", 9, "bold")).pack(
                 side="left", padx=(2, 14))
-        def redraw(*_):
+        def redraw(*_, start=0):
+            """Draw the strip; start > 0 (while printing) draws only the labels still to come."""
             canvas.delete("all")
             recs = recs_all if which.get() == "all" else recs_sel
-            show = recs
+            show = recs[start:]
             c = cut_now()
             along_x = r.landscape  # tape feeds along the label's length
             vw, vh = max(200, canvas.winfo_width()), max(200, canvas.winfo_height())
             gap = 14
             x0 = 20 if along_x else 34  # room for the #numbers left of a downward strip
             if zoom.get() == "Fit":  # the whole strip in view, as big as possible (scroll if it'd get unreadable)
-                rmin, rmax = readable_scale(r.W, r.H), 6
+                rmin, rmax = readable_scale(r.W, r.H), 10
                 if along_x:  # rows of labels; each row has its number captions and cut marks
-                    sc = fit_scale(max(1, len(recs)), r.W, r.H, vw - 40, vh - 40, gap, gap + 22, smin=rmin, smax=rmax)
+                    sc = fit_scale(max(1, len(show)), r.W, r.H, vw - 40, vh - 40, gap, gap + 22, smin=rmin, smax=rmax)
                 else:  # columns running down; wraps at the bottom of the view
-                    sc = fit_scale(max(1, len(recs)), r.W, r.H, vw - x0 - 12, vh - 30, gap + 30, gap,
+                    sc = fit_scale(max(1, len(show)), r.W, r.H, vw - x0 - 12, vh - 30, gap + 30, gap,
                                    smin=rmin, smax=rmax)
             else:
                 sc = int(zoom.get().rstrip("%")) / 100 * 96 / 72
@@ -4050,7 +4063,7 @@ class App(tk.Tk):
             x, y = x0, y0
             mark = lambda x0, y0, x1, y1, color, dash: canvas.create_line(x0, y0, x1, y1, fill=color, width=2,
                                                                           dash=dash, tags=(f"L{i}",))
-            for i, rec in enumerate(show):
+            for i, rec in enumerate(show, start):
                 # wrap the tape onto a new row/column when it reaches the edge of the view
                 if along_x and x > x0 and x + lw > vw - 20:
                     x, y = x0, y + lh + gap + 22
@@ -4108,7 +4121,14 @@ class App(tk.Tk):
             if bb:
                 canvas.configure(scrollregion=(0, 0, bb[2] + 30, bb[3] + 30))
 
-        canvas.bind("<Configure>", lambda e: redraw() if zoom.get() == "Fit" and not state.get("printing") else None)
+        def on_resize(_e):
+            if zoom.get() != "Fit":
+                return
+            if state.get("printing"):
+                state["relayout"] = True  # the print animation re-flows when no label is mid-fade
+            else:
+                redraw()
+        canvas.bind("<Configure>", on_resize)
         pcb.bind("<<ComboboxSelected>>", load_cut_defaults)
 
         def go():
@@ -4332,8 +4352,20 @@ class App(tk.Tk):
                     if a >= 1.0:
                         canvas.delete(f"L{i}")
                         del t["fades"][i]
+                        state["relayout"] = True
                     else:
                         t["fades"][i][0] = f
+                # the labels still to print move up and grow to fill the space the printed ones left
+                if state.get("relayout") and not state.get("relayout_at"):
+                    state["relayout_at"] = time.time()
+                waited = time.time() - (state.get("relayout_at") or time.time())
+                if (state.get("relayout") and t["shown"] < n and zoom.get() == "Fit"
+                        and (not t["fades"] or waited > 1.5)):  # labels printing fast: don't wait for every fade
+                    state["relayout"], state["relayout_at"] = False, None
+                    t["fades"].clear()
+                    redraw(start=t["shown"])
+                    canvas.xview_moveto(0)
+                    canvas.yview_moveto(0)
                 # pulse an outline round the label being printed
                 canvas.delete("hl")
                 cur = t["shown"]
@@ -4346,9 +4378,10 @@ class App(tk.Tk):
                         col = "#%02x%02x%02x" % tuple(round(b0 + (a0 - b0) * (0.35 + 0.65 * k)) for a0, b0 in zip(acc, bg))
                         canvas.create_rectangle(bb[0] - 3, bb[1] - 3, bb[2] + 3, bb[3] + 3, outline=col,
                                                 width=3, tags="hl")
-                        canvas.create_text(bb[0] + 2, bb[1] - 4, anchor="sw", text=f"#{cur + 1}  Printing…",
-                                           fill=col, font=("Segoe UI", 8, "bold"), tags="hl")
-                        canvas.delete(f"N{cur}")
+                        if r.landscape:  # rows have room above for a caption; columns don't (the #number stays)
+                            canvas.create_text(bb[0] + 2, bb[1] - 4, anchor="sw", text=f"#{cur + 1}  Printing…",
+                                               fill=col, font=("Segoe UI", 8, "bold"), tags="hl")
+                            canvas.delete(f"N{cur}")
                         # keep it in view
                         sr = canvas.bbox("all")
                         top, bottom = canvas.canvasy(0), canvas.canvasy(canvas.winfo_height())
