@@ -299,6 +299,28 @@ TIPS = {
 }
 
 
+def fit_scale(n, W, H, aw, ah, gw, gh, eh=0.0, smin=0.5, smax=6.0):
+    """Biggest scale at which n labels (W x H points) fit in an aw x ah area as a grid, with gw / gh
+    pixels between columns / rows and eh extra pixels per row (a caption). Never below smin, so
+    labels stay readable (the view scrolls instead), never above smax."""
+    if n <= 0 or W <= 0 or H <= 0:
+        return smin
+    best = 0.0
+    for cols in range(1, n + 1):
+        rows = -(-n // cols)
+        sw = (aw - (cols - 1) * gw) / (cols * W)
+        sh = (ah - (rows - 1) * gh - rows * eh) / (rows * H)
+        best = max(best, min(sw, sh))
+        if sw < best:  # more columns only get narrower
+            break
+    return max(smin, min(best * 0.995, smax))
+
+
+def readable_scale(W, H, px=24):
+    """Scale at which the label's short side is about px pixels: small, but the text still reads."""
+    return px / max(1.0, min(W, H))
+
+
 class FlowBar(tk.Canvas):
     """Light-blue progress bar with stripes flowing to the right. Takes
     configure(maximum=..., value=...) like ttk.Progressbar; the fill glides to the new value."""
@@ -2141,12 +2163,8 @@ class App(tk.Tk):
                           values=["Fit", "50%", "75%", "100%", "150%", "200%", "300%"])
         zc.pack(side="left", padx=4)
         zc.bind("<<ComboboxSelected>>", lambda e: self.render_labels())
-        ttk.Label(tb, text="Show up to").pack(side="left", padx=(10, 2))
-        self.max_show = tk.StringVar(value="50")
-        ms = ttk.Combobox(tb, textvariable=self.max_show, width=5, state="readonly", values=["10", "50", "200", "1000"])
-        ms.pack(side="left")
-        ms.bind("<<ComboboxSelected>>", lambda e: self.render_labels())
-        ttk.Label(tb, text="labels").pack(side="left", padx=2)
+        ttk.Label(tb, text="Fit shows every label at once, as big as the view allows.",
+                  style="Hint.TLabel").pack(side="left", padx=(10, 2))
         cf = ttk.Frame(lv)
         cf.pack(fill="both", expand=True)
         self.cv = tk.Canvas(cf, background=self.pal["canvas"], highlightthickness=0,
@@ -3617,36 +3635,30 @@ class App(tk.Tk):
             return
         r = self.renderer
         recs = getattr(self, "_recs", [])
-        try:
-            limit = int(self.max_show.get())
-        except ValueError:
-            limit = 50
         cw = max(200, cv.winfo_width())
+        ch = max(150, cv.winfo_height())
         gap, cap = 14, 16
         z = self.zoom.get()
-        if z == "Fit":
-            # tall labels (PDU strips): two across, scroll down; wide labels: one across
-            s = (cw - 3 * gap) / (2 * r.W) if r.H > r.W * 1.5 else (cw - 2 * gap) / r.W
-            s = max(0.5, min(s, 12))
+        if z == "Fit":  # every label in view, as big as possible; scroll only if they'd get too small to read
+            s = fit_scale(max(1, len(recs)), r.W, r.H, cw - 2 * gap, ch - 2 * gap, gap, gap, cap,
+                          smin=readable_scale(r.W, r.H), smax=12)
         else:
             s = int(z.rstrip("%")) / 100 * 96 / 72  # 100% = actual size on a 96-dpi screen
         lw, lh = r.W * s, r.H * s
         per_row = max(1, int((cw - gap) // (lw + gap)))
-        show = recs[:limit] if recs else [{}]
+        show = recs if recs else [{}]
+        cap_font = tkfont.Font(family="Segoe UI", size=8)
         for i, rec in enumerate(show):
             col, row = i % per_row, i // per_row
             x = gap + col * (lw + gap)
             y = gap + row * (lh + gap + cap)
             if recs:
-                cv.create_text(x, y, anchor="nw", font=("Segoe UI", 8), fill=self.pal["caption"],
-                               text=f"#{i + 1}" + (f"  {rec.get('Rack', '')}" if rec.get("Rack") else "")
-                                    + (f"  copy {rec['Copy']}" if rec.get("Copy", 1) > 1 else ""))
+                parts = [f"#{i + 1}"] + ([rec["Rack"]] if rec.get("Rack") else [])                     + ([f"copy {rec['Copy']}"] if rec.get("Copy", 1) > 1 else [])
+                while len(parts) > 1 and cap_font.measure("  ".join(parts)) > lw:
+                    parts.pop()  # small labels: keep the caption inside its own column
+                cv.create_text(x, y, anchor="nw", font=cap_font, fill=self.pal["caption"], text="  ".join(parts))
             r.draw(cv, x, y + cap, s, rec if recs else {f: f"<{f}>" for f in self.tpl.fields})
             self._label_boxes.append((x, y + cap, x + lw, y + cap + lh, i, rec.get("_row", -1)))
-        if len(recs) > limit:
-            y = gap + ((len(show) - 1) // per_row + 1) * (lh + gap + cap)
-            cv.create_text(gap, y, anchor="nw", fill=self.pal["caption"], font=("Segoe UI", 9, "italic"),
-                           text=f"… {len(recs) - limit} more label(s) not shown (raise 'Show up to')")
         bb = cv.bbox("all")
         if bb:
             cv.configure(scrollregion=(0, 0, bb[2] + gap, bb[3] + gap))
@@ -4015,34 +4027,35 @@ class App(tk.Tk):
             sw.pack(side="left")
             tk.Label(legend, text=text, fg=color, bg=self.pal["bg"], font=("Segoe UI", 9, "bold")).pack(
                 side="left", padx=(2, 14))
-        LIMIT = 60
-
         def redraw(*_):
             canvas.delete("all")
             recs = recs_all if which.get() == "all" else recs_sel
-            show = recs[:LIMIT]
+            show = recs
             c = cut_now()
             along_x = r.landscape  # tape feeds along the label's length
             vw, vh = max(200, canvas.winfo_width()), max(200, canvas.winfo_height())
-            if zoom.get() == "Fit":  # ~3 labels per row (long wraps) / one label per column height (tall labels)
-                if along_x:
-                    sc = min((vw - 70) / 3 / r.W, (vh * 0.28) / r.H)
-                else:
-                    sc = min((vh - 50) / r.H, (vw - 70) / 3 / r.W)
-                sc = max(0.4, min(sc, 6))
+            gap = 14
+            x0 = 20 if along_x else 34  # room for the #numbers left of a downward strip
+            if zoom.get() == "Fit":  # the whole strip in view, as big as possible (scroll if it'd get unreadable)
+                rmin, rmax = readable_scale(r.W, r.H), 6
+                if along_x:  # rows of labels; each row has its number captions and cut marks
+                    sc = fit_scale(max(1, len(recs)), r.W, r.H, vw - 40, vh - 40, gap, gap + 22, smin=rmin, smax=rmax)
+                else:  # columns running down; wraps at the bottom of the view
+                    sc = fit_scale(max(1, len(recs)), r.W, r.H, vw - x0 - 12, vh - 30, gap + 30, gap,
+                                   smin=rmin, smax=rmax)
             else:
                 sc = int(zoom.get().rstrip("%")) / 100 * 96 / 72
             lw, lh = r.W * sc, r.H * sc
-            gap = 14
-            x = y = 20
+            y0 = 32 if along_x else 20  # room above the first row for the ✂ marks
+            x, y = x0, y0
             mark = lambda x0, y0, x1, y1, color, dash: canvas.create_line(x0, y0, x1, y1, fill=color, width=2,
                                                                           dash=dash, tags=(f"L{i}",))
             for i, rec in enumerate(show):
                 # wrap the tape onto a new row/column when it reaches the edge of the view
-                if along_x and x > 20 and x + lw > vw - 20:
-                    x, y = 20, y + lh + gap + 22
-                elif not along_x and y > 20 and y + lh > vh - 10:
-                    x, y = x + lw + gap + 30, 20
+                if along_x and x > x0 and x + lw > vw - 20:
+                    x, y = x0, y + lh + gap + 22
+                elif not along_x and y > y0 and y + lh > vh - 10:
+                    x, y = x + lw + gap + 30, y0
                 lt = ("p", f"L{i}")
                 r.draw(canvas, x, y, sc, rec, tag=lt)
                 canvas.create_text((x + 3, y - 3) if along_x else (x - 4, y + 3),
@@ -4082,10 +4095,6 @@ class App(tk.Tk):
                                        anchor="w" if along_x else "n", fill=self.pal["caption"],
                                        font=("Segoe UI", 8, "italic"),
                                        text="chain: last label stays in the\nprinter until the next print")
-            if len(recs) > LIMIT:
-                canvas.create_text(20, (y if not along_x else y + lh + 40), anchor="nw", fill=self.pal["caption"],
-                                   font=("Segoe UI", 9, "italic"),
-                                   text=f"… {len(recs) - LIMIT} more label(s) not shown in the preview")
             fulls = sum(1 for i in range(len(recs)) if (c["auto"] and (i + 1) % c["every"] == 0 and i < len(recs) - 1))
             pieces = fulls + (0 if (c["chain"] and not c["trim"]) else 1) if (c["auto"] or c["trim"] or not c["chain"]) else 1
             metres = len(recs) * len_mm / 1000 + 0.025  # + the lead-in the printer feeds first
