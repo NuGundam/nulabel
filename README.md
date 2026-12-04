@@ -78,6 +78,8 @@ signed with a code-signing certificate.
   program is reopened; a warning when long text prints much smaller than the rest.
 - Or **Generate** a `.lbx` + `_DATABASE_*.csv` for P-touch Editor (CSV opens on any PC —
   `.xlsx` needs Microsoft's 32-bit Access Runtime).
+- **Edit by outlet** for labels made of repeating groups (PDU banks): one line per outlet in label
+  order, a live picture of the label, and paste a column from Excel (`ToR 1 - PS1` splits into device + PSU).
 - Presets (a *Basic* starter per template), Iterate (continue numbering, incl. racks),
   Fill column, search, sortable columns, undo/redo, section import from Excel/CSV,
   duplicate-port highlighting, light and dark mode.

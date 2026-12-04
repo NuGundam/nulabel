@@ -263,6 +263,9 @@ TIPS = {
     "↶ Undo": "Undo the last change to the table (Ctrl+Z).",
     "↷ Redo": "Redo what was undone (Ctrl+Y).",
     "Add": "Add an empty row below the selected row (or at the end) and start typing in it.",
+    "Edit by outlet…": "Edit labels made of repeating groups (a PDU bank: Outlet / Device / PSU / RU for each outlet) "
+                       "one outlet per line, in the order they appear on the label, with a live picture. "
+                       "Paste a column from Excel to fill many outlets at once.",
     "Iterate…": "Continue a series from the selected row(s): SW1.45 -> SW1.46, U01 -> U02 …, optionally counting "
                 "up the rack too (Ctrl+I).",
     "Duplicate": "Copy the selected rows (Ctrl+D).",
@@ -582,6 +585,9 @@ class FlowFrame(ttk.Frame):
         width = max(self.winfo_width(), 50)
         x = y = line_h = 0
         for w, gap in self._items:
+            if getattr(w, "_hidden", False):
+                w.place_forget()
+                continue
             rw, rh = w.winfo_reqwidth(), w.winfo_reqheight()
             if x and x + rw > width:
                 x, y = 0, y + line_h + 4
@@ -592,6 +598,30 @@ class FlowFrame(ttk.Frame):
         h = y + line_h + 2
         if int(self.cget("height") or 0) != h:
             self.configure(height=h)
+
+
+def field_groups(fields):
+    """Fields that repeat in groups, e.g. 'Outlet A', 'SUT/Device A', 'PSU A', 'Outlet B', ... ->
+    (bases, keys, {key: {base: field}}, other fields), or None when the template has no such groups."""
+    pat = re.compile(r"^(.*\S)\s+([A-Z]|\d{1,2})$")
+    by = {}
+    for f in fields:
+        m = pat.match(f)
+        if m:
+            by.setdefault(m.group(2), {})[m.group(1)] = f
+    keys = [k for k, d in by.items() if len(d) >= 2]
+    if len(keys) < 2:
+        return None
+    bases = []
+    for k in keys:
+        for b in by[k]:
+            if b not in bases:
+                bases.append(b)
+    grouped = {by[k][b] for k in keys for b in by[k]}
+    return bases, keys, {k: by[k] for k in keys}, [f for f in fields if f not in grouped]
+
+
+_PSU_SPLIT = re.compile(r"^(.*?\S)\s*-\s*(PS\s?\d+|PSU\s?\d+)\s*$", re.I)
 
 
 _RACK_TOKEN = re.compile(r"\{rack(no)?\s*([+-]\s*\d+)?\}")
@@ -2150,6 +2180,10 @@ class App(tk.Tk):
                          ("Delete", self.del_rows), ("Up", lambda: self.move(-1)), ("Down", lambda: self.move(1)),
                          ("Fill column…", self.fill_dialog), ("Replace…", self.replace_dialog), ("Clear", self.clear_rows)):
             bf.add(ttk.Button(bf, text=txt, command=cmd))
+        self.outlet_btn = bf.add(ttk.Button(bf, text="Edit by outlet…",
+                                            command=lambda: self.outlet_editor()), gap=4)
+        self.outlet_btn._hidden = True
+        self._btn_flow = bf
         self._undo, self._redo = [], []
         self.bind_all("<Control-z>", lambda e: self._key_undo(self.undo))
         self.bind_all("<Control-y>", lambda e: self._key_undo(self.redo))
@@ -2462,6 +2496,9 @@ class App(tk.Tk):
         # keep rows whose fields still exist
         self.set_rows([r for r in old_rows if any(r.get(f) for f in tpl.fields)])
         self.after(50, self._fix_sash)
+        if hasattr(self, "outlet_btn"):  # labels made of repeating groups (PDU banks) get the outlet editor
+            self.outlet_btn._hidden = field_groups(tpl.fields) is None
+            self._btn_flow.reflow()
         if not tpl.has_db or not tpl.fields:
             self.tpl_info.config(text="⚠ Not linked to a database — can't batch. "
                                       "Link it in P-touch: File > Database > Connect.", style="Err.TLabel")
@@ -2962,6 +2999,11 @@ class App(tk.Tk):
         iid = self.tree.identify_row(event.y)
         col = self.tree.identify_column(event.x)
         if iid:
+            ci = int(col[1:]) - 1
+            g = field_groups(self.tpl.fields) if self.tpl else None
+            if g and ci < len(self.cols) and self.cols[ci] in {f for d in g[2].values() for f in d.values()}:
+                self.outlet_editor(iid, self.cols[ci])  # a bank of outlets: edit it outlet by outlet
+                return "break"
             self._open_editor(iid, col)
 
     def _open_editor(self, iid, col):
@@ -3188,6 +3230,239 @@ class App(tk.Tk):
             self._editor.event_generate("<Return>")
         fn()
         return "break"
+
+    # ---------------------------------------------------------- outlet editor
+    def outlet_editor(self, focus_iid=None, focus_field=None):
+        """One line per outlet (group) for labels like PDU banks: Outlet / SUT/Device / PSU / RU repeated
+        A..F. Lines follow the label from top to bottom; the label being edited is drawn live."""
+        g = field_groups(self.tpl.fields) if self.tpl else None
+        if not g:
+            return
+        if self._editor:
+            self._editor.event_generate("<Return>")
+        bases, keys, by, others = g
+        fields = self.tpl.fields
+        r = getattr(self, "renderer", None)
+        pos = {}
+        for op in (r.ops if r else []):
+            if op.get("field"):
+                pos[op["field"]] = min(pos.get(op["field"], (1e9, 1e9)), (round(op["y"]), op["x"]))
+        keys = sorted(keys, key=lambda k: min(pos.get(f, (1e9, 1e9)) for f in by[k].values()))
+        iids = list(self.all_iids())
+        width = len(self.cols)
+        data = [(list(self.tree.item(i, "values")) + [""] * width)[:width] for i in iids]
+        if not data:
+            data = [[""] * width]
+        orig = [list(d) for d in data]
+        fidx = {c: n for n, c in enumerate(self.cols)}
+        psu_base = next((b for b in bases if re.search(r"\bpsu?\b|power supply", b, re.I)), None)
+
+        win = self._toplevel(maximizable=True)
+        win.title(f"Edit by outlet — {self.tpl.name}")
+        win.transient(self)
+        win.grab_set()
+        top = ttk.Frame(win, padding=(10, 8, 10, 4))
+        top.pack(fill="x")
+        ttk.Label(top, style="Hint.TLabel", justify="left", wraplength=760, text=(
+            "One line per outlet, top to bottom as on the label. Enter / ↑ ↓ move between lines. "
+            "Paste a column (or several) from Excel into a cell to fill the lines below it — "
+            f"“ToR 1 - PS1” is split into {bases[1] if len(bases) > 1 else 'device'} and {psu_base} for you."
+            if psu_base else
+            "One line per outlet, top to bottom as on the label. Enter / ↑ ↓ move between lines. "
+            "Paste a column (or several) from Excel into a cell to fill the lines below it.")).pack(anchor="w")
+        body = ttk.Frame(win, padding=(10, 0, 10, 0))
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(0, weight=1)
+        cv = tk.Canvas(body, background=self.pal["bg"], highlightthickness=0)
+        ys = ttk.Scrollbar(body, orient="vertical", command=cv.yview)
+        cv.configure(yscrollcommand=ys.set)
+        cv.grid(row=0, column=0, sticky="nsew")
+        ys.grid(row=0, column=1, sticky="ns")
+        inner = ttk.Frame(cv)
+        cv.create_window(0, 0, window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+        pf = ttk.LabelFrame(body, text="Label", padding=4)
+        pf.grid(row=0, column=2, sticky="ns", padx=(10, 0))
+        pcap = ttk.Label(pf, text="", style="Hint.TLabel")
+        pcap.pack(anchor="w")
+        pc = tk.Canvas(pf, background=self.pal["canvas"], highlightthickness=0, width=260, height=520)
+        pc.pack(fill="both", expand=True)
+
+        def wide(b):
+            vals = [d[fidx[by[k][b]]] for d in data for k in keys if b in by[k]]
+            return max([len(str(v)) for v in vals] + [0]) > 5 or re.search(r"device|name|desc|sut", b, re.I)
+
+        widths = {b: 22 if wide(b) else 7 for b in bases}
+        vars_, lines, label_of = {}, [], {}
+        state = {"cur": 0, "job": None}
+
+        def show_label(k):
+            state["cur"] = k
+            pc.delete("all")
+            if not r:
+                return
+            rec = {f: data[k][fidx[f]] for f in fields}
+            cw, ch = max(120, pc.winfo_width()), max(200, pc.winfo_height())
+            sc = min((cw - 16) / r.W, (ch - 16) / r.H)
+            r.draw(pc, (cw - r.W * sc) / 2, 8, sc, rec)
+            note = data[k][fidx[NOTE]] if NOTE in fidx else ""
+            pcap.config(text=f"Label #{k + 1}" + (f" — {note}" if note else ""))
+
+        def changed(k, f, var):
+            data[k][fidx[f]] = var.get()
+            if state["job"]:
+                win.after_cancel(state["job"])
+            state["job"] = win.after(120, lambda: show_label(k))
+
+        def cell(parent, k, f, w):
+            v = tk.StringVar(value=data[k][fidx[f]])
+            v.trace_add("write", lambda *_: changed(k, f, v))
+            e = ttk.Entry(parent, textvariable=v, width=w)
+            vars_[(k, f)] = v
+            e.bind("<FocusIn>", lambda ev: (state["cur"] != k and show_label(k), ev.widget.select_range(0, "end")))
+            return e
+
+        def build():
+            for w in inner.winfo_children():
+                w.destroy()
+            vars_.clear()
+            lines.clear()
+            row = 0
+            ttk.Label(inner, text="").grid(row=row, column=0)
+            for c, b in enumerate(bases, 1):
+                ttk.Label(inner, text=b, font=("Segoe UI", 9, "bold")).grid(row=row, column=c, sticky="w", padx=2)
+            row += 1
+            for k in range(len(data)):
+                hdr = ttk.Frame(inner)
+                hdr.grid(row=row, column=0, columnspan=len(bases) + 1, sticky="ew", pady=(10 if k else 4, 2))
+                ttk.Label(hdr, text=f"Label #{k + 1}", font=("Segoe UI", 9, "bold")).pack(side="left")
+                for f in others + ([NOTE] if NOTE in fidx else []):
+                    ttk.Label(hdr, text=("   " + f + ":") if f != NOTE else "   Note (not printed):",
+                              style="Hint.TLabel").pack(side="left")
+                    cell(hdr, k, f, 34 if f == NOTE else 14).pack(side="left", padx=(4, 0))
+                row += 1
+                for key in keys:
+                    ttk.Label(inner, text=key, style="Hint.TLabel").grid(row=row, column=0, sticky="e", padx=(0, 4))
+                    line = []
+                    for c, b in enumerate(bases, 1):
+                        f = by[key].get(b)
+                        if not f:
+                            line.append(None)
+                            continue
+                        e = cell(inner, k, f, widths[b])
+                        e.grid(row=row, column=c, sticky="w", padx=2, pady=1)
+                        j, cc = len(lines), c - 1
+                        e.bind("<Down>", lambda ev, j=j, cc=cc: go(j + 1, cc))
+                        e.bind("<Return>", lambda ev, j=j, cc=cc: go(j + 1, cc))
+                        e.bind("<Up>", lambda ev, j=j, cc=cc: go(j - 1, cc))
+                        e.bind("<<Paste>>", lambda ev, j=j, cc=cc: paste(j, cc))
+                        line.append(e)
+                    lines.append((k, key, line))
+                    row += 1
+            win.after_idle(lambda: show_label(min(state["cur"], len(data) - 1)))
+
+        def go(j, cc):
+            if 0 <= j < len(lines) and lines[j][2][cc] is not None:
+                e = lines[j][2][cc]
+                e.focus_set()
+                see(e)
+            return "break"
+
+        def see(e):
+            win.update_idletasks()
+            h = max(1, inner.winfo_height())
+            y, top_, bot = e.winfo_y(), cv.canvasy(0), cv.canvasy(cv.winfo_height())
+            if y < top_ + 20 or y + e.winfo_height() > bot - 10:
+                cv.yview_moveto(max(0, y - cv.winfo_height() / 3) / h)
+
+        def put(j, cc, val, split=False):
+            k, key, line = lines[j]
+            b = bases[cc]
+            f = by[key].get(b)
+            if not f:
+                return
+            m = _PSU_SPLIT.match(val.strip()) if psu_base and b != psu_base and by[key].get(psu_base) else None
+            if m:
+                vars_[(k, f)].set(m.group(1))
+                vars_[(k, by[key][psu_base])].set(m.group(2).upper().replace(" ", ""))
+            else:
+                vars_[(k, f)].set(val.strip())
+                if split and psu_base and b != psu_base and by[key].get(psu_base):
+                    vars_[(k, by[key][psu_base])].set("")  # pasted device has no PSU part
+
+        def paste(j, cc):
+            try:
+                txt = win.clipboard_get()
+            except tk.TclError:
+                return None
+            grid = [ln.split("\t") for ln in txt.replace("\r", "").rstrip("\n").split("\n")]
+            if len(grid) == 1 and len(grid[0]) == 1 and not (psu_base and _PSU_SPLIT.match(grid[0][0].strip())):
+                return None  # ordinary paste into this one cell
+            for dj, cells in enumerate(grid):
+                if j + dj >= len(lines):
+                    break
+                for dc, val in enumerate(cells):
+                    if cc + dc < len(bases):
+                        put(j + dj, cc + dc, val, split=len(cells) == 1)
+            self.say(f"Pasted {len(grid)} line(s).")
+            return "break"
+
+        def add_label():
+            data.append([""] * width)
+            build()
+            win.after(50, lambda: (cv.yview_moveto(1.0), go(len(lines) - len(keys), 0)))
+
+        def ok(*_):
+            if data == orig:
+                win.destroy()
+                return
+            self._push()
+            for i, iid in enumerate(iids):
+                if data[i] != orig[i]:
+                    self.tree.item(iid, values=data[i])
+            for d in data[len(iids):]:
+                self.tree.insert("", "end", values=d)
+            win.destroy()
+            self.apply_filter()
+            self.update_preview()
+            self.say("Outlets updated. Ctrl+Z to undo.")
+
+        def cancel(*_):
+            if data != orig and not messagebox.askyesno("Edit by outlet", "Discard your changes?", parent=win):
+                return
+            win.destroy()
+
+        bf = ttk.Frame(win, padding=10)
+        bf.pack(fill="x")
+        ttk.Button(bf, text="+ Add label", command=add_label).pack(side="left")
+        ttk.Button(bf, text="OK", command=ok).pack(side="right", padx=(4, 0))
+        ttk.Button(bf, text="Cancel", command=cancel).pack(side="right")
+        win.protocol("WM_DELETE_WINDOW", cancel)
+        win.bind("<Escape>", cancel)
+        win.bind("<Control-Return>", ok)
+        win.bind("<MouseWheel>", lambda e: cv.yview_scroll(int(-e.delta / 120) * 3, "units"))
+        pc.bind("<Configure>", lambda e: show_label(state["cur"]))
+        build()
+        win.update_idletasks()
+        cv.configure(width=inner.winfo_reqwidth())  # every column visible
+        win.update_idletasks()
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        w = min(sw - 80, win.winfo_reqwidth())
+        h = min(sh - 120, max(560, inner.winfo_reqheight() + 150))
+        win.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
+        # start on the line that was double-clicked
+        k0 = iids.index(focus_iid) if focus_iid in iids else 0
+        cc0 = 0
+        key0 = keys[0]
+        if focus_field:
+            for key in keys:
+                for b, f in by[key].items():
+                    if f == focus_field:
+                        key0, cc0 = key, bases.index(b)
+        j0 = next((j for j, (k, key, _) in enumerate(lines) if k == k0 and key == key0), 0)
+        state["cur"] = k0
+        win.after(80, lambda: go(j0, cc0) if lines[j0][2][cc0] is not None else None)
 
     # ---------------------------------------------------------- iterate
     def iterate_dialog(self):

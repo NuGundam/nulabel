@@ -52,6 +52,12 @@ How to use
          R11.SW1.1 -> R12.SW1.2 -> R13.SW1.3 (untick the port column to
          keep the port and only change the rack). Rows with {rack} become
          fixed racks from the start rack you choose (R01, R02, R03 ...).
+     Edit by outlet… (or double-click an outlet cell) appears for labels
+       made of repeating groups, like a PDU bank (Outlet / SUT/Device /
+       PSU / RU for outlets A-F). One line per outlet, top to bottom as on
+       the label, with a live picture of the label. Paste a column from
+       Excel into a cell to fill the lines below it; "ToR 1 - PS1" is split
+       into SUT/Device "ToR 1" and PSU "PS1".
      Undo / Redo (Ctrl+Z / Ctrl+Y) cover every change to the table.
      Right-click a row for a menu: edit, add a row below, duplicate, iterate,
        fill, find and replace, copy / cut / paste, print only those rows, delete.
