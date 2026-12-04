@@ -3309,7 +3309,10 @@ class App(tk.Tk):
                           tags=("chg" if changed else "now",))
             for r, vals in new[:SHOW]:
                 pv.insert("", "end", values=[f"+{r}"] + [str(v) for v in vals[:nf]], tags=("new",))
-            more = f" (showing the first {SHOW})" if len(new) > SHOW else ""
+            kids = pv.get_children()
+            if kids:
+                pv.see(kids[-1])  # keep the latest new row in view
+            more =f" (showing the first {SHOW})" if len(new) > SHOW else ""
             pinfo.config(text=f"Adds {len(new)} row(s) after the selection{more}.", style="Hint.TLabel")
 
         def ok(*_):
