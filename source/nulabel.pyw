@@ -42,7 +42,7 @@ else:
     HERE = os.path.dirname(os.path.abspath(__file__))
     if os.path.basename(HERE).lower() == "source":
         HERE = os.path.dirname(HERE)
-VERSION = "1.7.0"  # shown in the window title; keep source/version_info.txt in step
+VERSION = "1.7.1"  # shown in the window title; keep source/version_info.txt in step
 BOX_OFF, BOX_ON = "☐", "☒"   # table tick boxes (ticked = X)
 BOX_SOME = BOX_OFF   # some rows ticked: the "N selected" count says how many
 TABLE_TIP = ("Select all ticks every row shown — untick to clear. Ticked rows are what Delete, Duplicate, "
