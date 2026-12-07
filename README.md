@@ -80,6 +80,9 @@ signed with a code-signing certificate.
   `.xlsx` needs Microsoft's 32-bit Access Runtime).
 - **Edit by outlet** for labels made of repeating groups (PDU banks): one line per outlet in label
   order, a live picture of the label, and paste a column from Excel (`ToR 1 - PS1` splits into device + PSU).
+- **Rules…** (Ctrl+R) to change many labels at once, ReNamer-style: an ordered list of Insert, Delete,
+  Replace, RegEx, Case, Serialize, Padding, Strip, Clean up, Rearrange and Mapping rules with a live
+  before/after preview; save lists as rule sets.
 - Presets (a *Basic* starter per template), Iterate (continue numbering, incl. racks),
   Fill column, search, sortable columns, undo/redo, section import from Excel/CSV,
   duplicate-port highlighting, light and dark mode.

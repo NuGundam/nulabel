@@ -27,7 +27,7 @@ import shutil
 import sys
 import zipfile
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox, simpledialog
 
 try:
     import openpyxl
@@ -274,6 +274,9 @@ TIPS = {
     "Down": "Move the selected rows down (this is also the print order).",
     "Fill column…": "Write a pattern into one column of many rows, e.g. {rack}.SW1.{n} with a counter.",
     "Replace…": "Find and replace text in the table, e.g. SW1 → SW2 (Ctrl+H). Works on the selected rows or all.",
+    "Rules…": "Change many labels at once with a list of rules, like the ReNamer tool: insert, delete, "
+              "replace, number, pad, change case, rearrange … They run top to bottom and the window shows "
+              "every change before you apply it (Ctrl+R).",
     "Clear": "Remove all rows (Undo brings them back).",
     "✕": "Clear the search and show all rows again (Esc).",
     # preview / bottom bar
@@ -322,6 +325,387 @@ def fit_scale(n, W, H, aw, ah, gw, gh, eh=0.0, smin=0.5, smax=6.0):
 def readable_scale(W, H, px=24):
     """Scale at which the label's short side is about px pixels: small, but the text still reads."""
     return px / max(1.0, min(W, H))
+
+# ---------------------------------------------------------------- rules (Rules… dialog)
+# Each rule is a dict: {"type": "Replace", "on": True, ...settings}. Rules run top to bottom on every
+# chosen cell, each one working on what the rule above it made (like ReNamer).
+_WHERE = ["at the end", "at the start", "at position", "after text", "before text"]
+_WHICH = ["all", "first", "last"]
+RULE_SPECS = {
+    # key, label, kind (text / int / choice / bool / lines), default, choices, shown-when
+    "Insert": [("text", "Insert", "text", "", None, None),
+               ("where", "Where", "choice", "at the end", _WHERE, None),
+               ("pos", "Position", "int", "1", None, lambda r: r.get("where") == "at position"),
+               ("match", "Text", "text", "", None, lambda r: r.get("where") in ("after text", "before text")),
+               ("right", "Count the position from the right", "bool", False, None,
+                lambda r: r.get("where") == "at position")],
+    "Delete": [("start", "Start", "choice", "from position", ["from position", "after text"], None),
+               ("pos", "Position", "int", "1", None, lambda r: r.get("start") == "from position"),
+               ("from_text", "Text", "text", "", None, lambda r: r.get("start") == "after text"),
+               ("until", "Delete", "choice", "count characters", ["count characters", "until text", "to the end"],
+                None),
+               ("count", "Characters", "int", "1", None, lambda r: r.get("until") == "count characters"),
+               ("until_text", "Until text", "text", "", None, lambda r: r.get("until") == "until text"),
+               ("right", "Work from the right", "bool", False, None, None)],
+    "Remove": [("text", "Remove", "text", "", None, None),
+               ("which", "Which", "choice", "all", _WHICH, None),
+               ("case", "Match case", "bool", False, None, None)],
+    "Replace": [("find", "Find", "text", "", None, None),
+                ("repl", "Replace with", "text", "", None, None),
+                ("which", "Which", "choice", "all", _WHICH, None),
+                ("case", "Match case", "bool", False, None, None),
+                ("word", "Whole words only", "bool", False, None, None)],
+    "RegEx": [("pattern", "Pattern", "text", "", None, None),
+              ("repl", "Replace with", "text", "", None, None),
+              ("case", "Match case", "bool", False, None, None)],
+    "Case": [("mode", "Make it", "choice", "UPPER CASE",
+              ["UPPER CASE", "lower case", "Title Case", "Sentence case", "iNVERT cASE"], None)],
+    "Serialize": [("start", "Start at", "int", "1", None, None),
+                  ("step", "Step", "int", "1", None, None),
+                  ("digits", "Pad to digits (0 = none)", "int", "0", None, None),
+                  ("system", "Count with", "choice", "1, 2, 3", ["1, 2, 3", "A, B, C", "a, b, c"], None),
+                  ("repeat", "Repeat each number", "int", "1", None, None),
+                  ("where", "Where", "choice", "at the end",
+                   ["at the end", "at the start", "at position", "replace the text"], None),
+                  ("pos", "Position", "int", "1", None, lambda r: r.get("where") == "at position"),
+                  ("reset_every", "Restart every N rows (0 = never)", "int", "0", None, None),
+                  ("reset_col", "Restart when this column changes", "column", "", None, None)],
+    "Padding": [("mode", "Numbers", "choice", "add zeros", ["add zeros", "remove zeros"], None),
+                ("digits", "Digits", "int", "2", None, lambda r: r.get("mode") == "add zeros"),
+                ("which", "Which numbers", "choice", "all", _WHICH, None)],
+    "Strip": [("digits", "Digits", "bool", False, None, None),
+              ("letters", "Letters", "bool", False, None, None),
+              ("spaces", "Spaces", "bool", False, None, None),
+              ("symbols", "Symbols (. - _ / …)", "bool", False, None, None),
+              ("chars", "These characters", "text", "", None, None),
+              ("where", "Where", "choice", "everywhere", ["everywhere", "at both ends", "at the start", "at the end"],
+               None)],
+    "Clean up": [("brackets", "Remove (…) [ … ] { … } and what's inside", "bool", False, None, None),
+                 ("under", "Underscores → spaces", "bool", False, None, None),
+                 ("collapse", "Many spaces → one", "bool", True, None, None),
+                 ("trim", "Trim spaces at both ends", "bool", True, None, None),
+                 ("spaces_to", "Then spaces → ", "choice", "(keep spaces)", ["(keep spaces)", "_", "-", "."], None)],
+    "Rearrange": [("delims", "Split at", "text", ".", None, None),
+                  ("pattern", "New order", "text", "$2.$1", None, None)],
+    "Mapping": [("pairs", "Old → new (one pair per line)", "lines", "", None, None),
+                ("exact", "Whole text must match (off: replace inside)", "bool", True, None, None),
+                ("case", "Match case", "bool", False, None, None)],
+}
+RULE_HINTS = {
+    "Insert": "{n} = row number   {n:02} = 01, 02 …   {Column name} = that column's text",
+    "Delete": "Positions count from 1.",
+    "RegEx": r"Python regex.  \1 or \g<1> = first ( ) group.   Example: (\d+)$  →  U\1",
+    "Serialize": "Counts down the rows in table order.",
+    "Rearrange": "$1 = first part, $2 = second …   $-1 = last part   $0 = the whole text.   "
+                 "Split at several: separate them with |",
+    "Mapping": "Separate old and new with a Tab (paste from Excel), =>  or a comma.",
+}
+
+
+def new_rule(kind="Replace"):
+    r = {"type": kind, "on": True}
+    for key, _l, _k, default, _c, _w in RULE_SPECS[kind]:
+        r[key] = default
+    return r
+
+
+def _rint(r, key, lo=None):
+    try:
+        v = int(str(r.get(key, "")).strip() or 0)
+    except ValueError:
+        raise ValueError(f"{r['type']}: '{r.get(key)}' is not a whole number.") from None
+    return v if lo is None else max(lo, v)
+
+
+def _alpha(n, upper=True):
+    """1 -> A, 26 -> Z, 27 -> AA."""
+    out = ""
+    n = max(1, n)
+    while n:
+        n, rem = divmod(n - 1, 26)
+        out = chr(65 + rem) + out
+    return out if upper else out.lower()
+
+
+def _spans(s, find, which, case, word=False):
+    if not find:
+        return []
+    pat = re.escape(find)
+    if word:
+        pat = r"(?<!\w)" + pat + r"(?!\w)"
+    sp = [m.span() for m in re.finditer(pat, s, 0 if case else re.I)]
+    return sp[:1] if which == "first" else sp[-1:] if which == "last" else sp
+
+
+def _put(s, spans, rep):
+    for a, b in reversed(spans):
+        s = s[:a] + rep + s[b:]
+    return s
+
+
+def _expand(text, row, i):
+    def f(m):
+        k = m.group(1)
+        mm = re.fullmatch(r"n(?::0?(\d+))?", k)
+        if mm:
+            return str(i + 1).zfill(int(mm.group(1) or 0))
+        return row[k] if k in row else m.group(0)
+    return re.sub(r"\{([^{}]+)\}", f, text)
+
+
+def _insert_at(s, add, where, pos=1, match="", right=False):
+    if where == "at the start":
+        return add + s
+    if where == "at the end":
+        return s + add
+    if where == "at position":
+        p = min(max(0, pos - 1), len(s))
+        return s[:len(s) - p] + add + s[len(s) - p:] if right else s[:p] + add + s[p:]
+    i = s.lower().find(match.lower()) if match else -1
+    if i < 0:
+        return s
+    j = i + len(match) if where == "after text" else i
+    return s[:j] + add + s[j:]
+
+
+def _map_pairs(text):
+    out = []
+    for line in str(text).splitlines():
+        if not line.strip():
+            continue
+        for sep in ("\t", "=>", "→", ","):
+            if sep in line:
+                a, b = line.split(sep, 1)
+                out.append((a.strip(), b.strip()))
+                break
+    return out
+
+
+def rule_apply(r, s, row, i, serial=None):
+    """One rule on one cell's text. row = the row's current texts by column, i = row number (0-based)."""
+    t = r["type"]
+    if t == "Insert":
+        return _insert_at(s, _expand(r.get("text", ""), row, i), r.get("where"), _rint(r, "pos", 1),
+                          r.get("match", ""), r.get("right"))
+    if t == "Delete":
+        right = bool(r.get("right"))
+        w = s[::-1] if right else s
+        if r.get("start") == "after text":
+            ft = r.get("from_text", "")
+            ft = ft[::-1] if right else ft
+            k = w.lower().find(ft.lower()) if ft else -1
+            if k < 0:
+                return s
+            a = k + len(ft)
+        else:
+            a = _rint(r, "pos", 1) - 1
+        if a >= len(w):
+            return s
+        u = r.get("until")
+        if u == "to the end":
+            b = len(w)
+        elif u == "until text":
+            ut = r.get("until_text", "")
+            ut = ut[::-1] if right else ut
+            k = w.lower().find(ut.lower(), a) if ut else -1
+            if k < 0:
+                return s
+            b = k
+        else:
+            b = a + _rint(r, "count", 0)
+        w = w[:a] + w[b:]
+        return w[::-1] if right else w
+    if t == "Remove":
+        return _put(s, _spans(s, r.get("text", ""), r.get("which"), r.get("case")), "")
+    if t == "Replace":
+        rep_ = _expand(r.get("repl", ""), row, i)
+        return _put(s, _spans(s, r.get("find", ""), r.get("which"), r.get("case"), r.get("word")), rep_)
+    if t == "RegEx":
+        if not r.get("pattern"):
+            return s
+        try:
+            return re.sub(r["pattern"], _expand(r.get("repl", ""), row, i), s, flags=0 if r.get("case") else re.I)
+        except re.error as e:
+            raise ValueError(f"RegEx: {e}") from None
+    if t == "Case":
+        m = r.get("mode")
+        if m == "UPPER CASE":
+            return s.upper()
+        if m == "lower case":
+            return s.lower()
+        if m == "Title Case":
+            return re.sub(r"[^\W\d_]+", lambda x: x.group()[0].upper() + x.group()[1:].lower(), s)
+        if m == "Sentence case":
+            s = s.lower()
+            k = next((j for j, c in enumerate(s) if c.isalpha()), None)
+            return s if k is None else s[:k] + s[k].upper() + s[k + 1:]
+        return s.swapcase()
+    if t == "Serialize":
+        sysn = r.get("system")
+        if sysn == "A, B, C":
+            num = _alpha(serial)
+        elif sysn == "a, b, c":
+            num = _alpha(serial, upper=False)
+        else:
+            num = ("-" if serial < 0 else "") + str(abs(serial)).zfill(_rint(r, "digits", 0))
+        if r.get("where") == "replace the text":
+            return num
+        return _insert_at(s, num, r.get("where"), _rint(r, "pos", 1))
+    if t == "Padding":
+        ms = list(re.finditer(r"\d+", s))
+        ms = ms[:1] if r.get("which") == "first" else ms[-1:] if r.get("which") == "last" else ms
+        for m in reversed(ms):
+            g = m.group()
+            new = g.zfill(_rint(r, "digits", 1)) if r.get("mode") == "add zeros" else (g.lstrip("0") or "0")
+            s = s[:m.start()] + new + s[m.end():]
+        return s
+    if t == "Strip":
+        chars = r.get("chars", "")
+
+        def bad(c):
+            return ((r.get("digits") and c.isdigit()) or (r.get("letters") and c.isalpha())
+                    or (r.get("spaces") and c.isspace())
+                    or (r.get("symbols") and not c.isalnum() and not c.isspace()) or (c in chars))
+        w = r.get("where")
+        if w == "everywhere":
+            return "".join(c for c in s if not bad(c))
+        a, b = 0, len(s)
+        if w in ("at both ends", "at the start"):
+            while a < b and bad(s[a]):
+                a += 1
+        if w in ("at both ends", "at the end"):
+            while b > a and bad(s[b - 1]):
+                b -= 1
+        return s[a:b]
+    if t == "Clean up":
+        if r.get("brackets"):
+            s = re.sub(r"\s*(\([^()]*\)|\[[^\[\]]*\]|\{[^{}]*\})", "", s)
+        if r.get("under"):
+            s = s.replace("_", " ")
+        if r.get("collapse"):
+            s = re.sub(r"[ \t]{2,}", " ", s)
+        if r.get("trim"):
+            s = s.strip()
+        to = r.get("spaces_to")
+        if to and to != "(keep spaces)":
+            s = s.replace(" ", to)
+        return s
+    if t == "Rearrange":
+        dl = [d for d in str(r.get("delims", "")).split("|") if d]
+        parts = re.split("|".join(map(re.escape, dl)), s) if dl and s else [s]
+
+        def part(m):
+            k = int(m.group(1))
+            if k == 0:
+                return s
+            k = k - 1 if k > 0 else k
+            return parts[k] if -len(parts) <= k < len(parts) else ""
+        return re.sub(r"\$(-?\d+)", part, r.get("pattern", ""))
+    if t == "Mapping":
+        pairs = _map_pairs(r.get("pairs", ""))
+        case = r.get("case")
+        if r.get("exact"):
+            key = s.strip() if case else s.strip().casefold()
+            for a, b in pairs:
+                if (a if case else a.casefold()) == key:
+                    return b
+            return s
+        for a, b in sorted(pairs, key=lambda p: -len(p[0])):
+            if a:
+                s = re.sub(re.escape(a), lambda m, b=b: b, s, flags=0 if case else re.I)
+        return s
+    return s
+
+
+def apply_rules(rules, rows, cols, targets):
+    """Run the ticked rules over rows (lists of texts, in table order) in the target column indexes.
+    Returns the new rows. Raises ValueError with a message for the user."""
+    on = [r for r in rules if r.get("on", True)]
+    state = [{"k": -1, "last": None} for _ in on]
+    out = []
+    for i, vals in enumerate(rows):
+        vals = list(vals)
+        for ri, r in enumerate(on):
+            serial = None
+            if r["type"] == "Serialize":
+                st = state[ri]
+                rc = r.get("reset_col") or ""
+                cur = vals[cols.index(rc)] if rc in cols else None
+                every = _rint(r, "reset_every", 0)
+                st["k"] += 1
+                if (rc in cols and i and cur != st["last"]) or (every and st["k"] >= every):
+                    st["k"] = 0
+                st["last"] = cur
+                serial = _rint(r, "start") + _rint(r, "step") * (st["k"] // _rint(r, "repeat", 1))
+            row = dict(zip(cols, vals))
+            for ci in targets:
+                vals[ci] = rule_apply(r, vals[ci], row, i, serial)
+                row[cols[ci]] = vals[ci]
+        out.append(vals)
+    return out
+
+
+def rule_text(r):
+    """One-line description of a rule for the list."""
+    t = r["type"]
+    q = lambda x: f"“{x}”"  # noqa: E731
+    if t == "Insert":
+        w = r.get("where")
+        tail = (f"at position {r.get('pos')}" + (" from the right" if r.get("right") else "")
+                if w == "at position" else f"{w[:-5]} {q(r.get('match', ''))}" if w in ("after text", "before text")
+                else w)
+        return f"Insert {q(r.get('text', ''))} {tail}"
+    if t == "Delete":
+        a = f"from position {r.get('pos')}" if r.get("start") == "from position" else f"after {q(r.get('from_text', ''))}"
+        u = r.get("until")
+        b = (f"{r.get('count')} character(s)" if u == "count characters"
+             else f"until {q(r.get('until_text', ''))}" if u == "until text" else "to the end")
+        return f"Delete {b} {a}" + (" (from the right)" if r.get("right") else "")
+    if t == "Remove":
+        return f"Remove {r.get('which')} {q(r.get('text', ''))}"
+    if t == "Replace":
+        return f"Replace {r.get('which')} {q(r.get('find', ''))} with {q(r.get('repl', ''))}"
+    if t == "RegEx":
+        return f"RegEx {q(r.get('pattern', ''))} → {q(r.get('repl', ''))}"
+    if t == "Case":
+        return r.get("mode", "")
+    if t == "Serialize":
+        w = r.get("where")
+        extra = ""
+        if r.get("reset_col"):
+            extra = f", restart on new {r['reset_col']}"
+        elif _safe_int(r.get("reset_every")):
+            extra = f", restart every {r['reset_every']}"
+        return (f"Number from {r.get('start')} step {r.get('step')} ({r.get('system')}) "
+                f"{'as the text' if w == 'replace the text' else w}{extra}")
+    if t == "Padding":
+        return (f"Pad {r.get('which')} numbers to {r.get('digits')} digits" if r.get("mode") == "add zeros"
+                else f"Remove leading zeros ({r.get('which')} numbers)")
+    if t == "Strip":
+        what = [k for k in ("digits", "letters", "spaces", "symbols") if r.get(k)]
+        if r.get("chars"):
+            what.append(q(r["chars"]))
+        return f"Strip {', '.join(what) or 'nothing'} {r.get('where')}"
+    if t == "Clean up":
+        what = [lbl.split(" (")[0] for k, lbl in (("brackets", "brackets"), ("under", "_ → space"),
+                                                  ("collapse", "extra spaces"), ("trim", "trim")) if r.get(k)]
+        if r.get("spaces_to") not in (None, "", "(keep spaces)"):
+            what.append(f"spaces → {r['spaces_to']}")
+        return "Clean up: " + (", ".join(what) or "nothing")
+    if t == "Rearrange":
+        return f"Split at {q(r.get('delims', ''))}, put back as {q(r.get('pattern', ''))}"
+    if t == "Mapping":
+        n = len(_map_pairs(r.get("pairs", "")))
+        return f"Map {n} value(s)" + ("" if r.get("exact") else " (inside the text)")
+    return t
+
+
+def _safe_int(v):
+    try:
+        return int(str(v).strip() or 0)
+    except ValueError:
+        return 0
+
 
 
 class FlowBar(tk.Canvas):
@@ -2023,6 +2407,7 @@ class App(tk.Tk):
         self.after(20000, self._autosave_tick)
         self.bind_all("<F1>", lambda e: self.show_shortcuts())
         self.bind_all("<Control-h>", lambda e: self.replace_dialog())
+        self.bind_all("<Control-r>", lambda e: self.rules_dialog())
 
     # ---------------------------------------------------------- layout
     def _build(self):
@@ -2181,7 +2566,8 @@ class App(tk.Tk):
         self.redo_btn = bf.add(ttk.Button(bf, text="↷ Redo", command=self.redo, state="disabled"), gap=14)
         for txt, cmd in (("Add", self.add_row), ("Iterate…", self.iterate_dialog), ("Duplicate", self.dup_rows),
                          ("Delete", self.del_rows), ("Up", lambda: self.move(-1)), ("Down", lambda: self.move(1)),
-                         ("Fill column…", self.fill_dialog), ("Replace…", self.replace_dialog), ("Clear", self.clear_rows)):
+                         ("Fill column…", self.fill_dialog), ("Replace…", self.replace_dialog), ("Rules…", self.rules_dialog),
+                         ("Clear", self.clear_rows)):
             bf.add(ttk.Button(bf, text=txt, command=cmd))
         self.outlet_btn = bf.add(ttk.Button(bf, text="Edit by outlet…",
                                             command=lambda: self.outlet_editor()), gap=4)
@@ -2619,6 +3005,7 @@ class App(tk.Tk):
             m.add_command(label="Iterate (continue the series)…", accelerator="Ctrl+I", command=self.iterate_dialog)
             m.add_command(label="Fill column…", command=self.fill_dialog)
         m.add_command(label="Find and replace…", accelerator="Ctrl+H", command=self.replace_dialog)
+        m.add_command(label="Rules (change many labels)…", accelerator="Ctrl+R", command=self.rules_dialog)
         m.add_separator()
         if n:
             m.add_command(label=f"Copy {rows}", accelerator="Ctrl+C", command=self.copy_rows)
@@ -2705,6 +3092,397 @@ class App(tk.Tk):
         win.bind("<Return>", ok)
         win.bind("<Escape>", lambda e: win.destroy())
         win.after(60, fe.focus_set)
+        return "break"
+
+    def rules_dialog(self):
+        """ReNamer-style batch edit: a list of rules (top to bottom) and a live before/after preview."""
+        if not self.tpl:
+            return "break"
+        if getattr(self, "_rules_win", None) and self._rules_win.winfo_exists():
+            self._rules_win.lift()
+            return "break"
+        win = self._toplevel(maximizable=True)
+        self._rules_win = win
+        win.title("Rules – change many labels at once")
+        win.grab_set()
+        p = self.pal
+        cfg = load_settings()
+        sets = dict(cfg.get("rule_sets") or {})
+        rules = [dict(r) for r in (cfg.get("rules_last") or []) if r.get("type") in RULE_SPECS] or [new_rule()]
+        cur = {"i": 0, "building": False}
+        pad = dict(padx=8, pady=4)
+        win.columnconfigure(0, weight=1)
+        win.rowconfigure(2, weight=1)
+
+        # ---- top: rule set + what to change
+        top = ttk.Frame(win)
+        top.grid(row=0, column=0, sticky="ew", **pad)
+        ttk.Label(top, text="Rule set:").pack(side="left")
+        set_var = tk.StringVar()
+        set_cb = ttk.Combobox(top, textvariable=set_var, values=sorted(sets), state="readonly", width=24)
+        set_cb.pack(side="left", padx=4)
+        col_var = tk.StringVar(value=cfg.get("rules_col") if cfg.get("rules_col") in self.cols else self.cols[0])
+        nsel = len(self.tree.selection())
+        scope = tk.StringVar(value="sel" if nsel > 1 else "all")
+        tf = ttk.Frame(win)
+        tf.grid(row=1, column=0, sticky="ew", **pad)
+        ttk.Label(tf, text="Change column:").pack(side="left")
+        ttk.Combobox(tf, textvariable=col_var, values=["All columns"] + self.cols, state="readonly",
+                     width=22).pack(side="left", padx=4)
+        ttk.Radiobutton(tf, text=f"Selected rows ({nsel})", value="sel", variable=scope).pack(side="left",
+                                                                                            padx=(12, 0))
+        ttk.Radiobutton(tf, text="All shown rows", value="all", variable=scope).pack(side="left", padx=8)
+
+        body = ttk.PanedWindow(win, orient="vertical")
+        body.grid(row=2, column=0, sticky="nsew", **pad)
+        upper = ttk.Frame(body)
+        body.add(upper, weight=1)
+        upper.columnconfigure(0, weight=3)
+        upper.columnconfigure(1, weight=2)
+        upper.rowconfigure(0, weight=1)
+
+        # ---- rule list
+        lf = ttk.LabelFrame(upper, text="Rules (run top to bottom)", padding=6)
+        lf.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        lf.columnconfigure(0, weight=1)
+        lf.rowconfigure(0, weight=1)
+        rl = ttk.Treeview(lf, columns=("n", "rule"), show="tree headings", height=7, selectmode="browse")
+        rl.heading("#0", text="On")
+        rl.column("#0", width=44, stretch=False, anchor="center")
+        rl.heading("n", text="#")
+        rl.column("n", width=30, stretch=False, anchor="center")
+        rl.heading("rule", text="Rule")
+        rl.column("rule", width=380)
+        rl.tag_configure("off", foreground=p["hint"])
+        rl.grid(row=0, column=0, sticky="nsew")
+        rsb = ttk.Scrollbar(lf, orient="vertical", command=rl.yview)
+        rsb.grid(row=0, column=1, sticky="ns")
+        rl.configure(yscrollcommand=rsb.set)
+        rb = ttk.Frame(lf)
+        rb.grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+        # ---- rule settings
+        ef = ttk.LabelFrame(upper, text="Rule settings", padding=6)
+        ef.grid(row=0, column=1, sticky="nsew")
+        ef.columnconfigure(1, weight=1)
+        kind_var = tk.StringVar()
+        ttk.Label(ef, text="Rule:").grid(row=0, column=0, sticky="e", padx=4, pady=3)
+        kind_cb = ttk.Combobox(ef, textvariable=kind_var, values=list(RULE_SPECS), state="readonly", width=16)
+        kind_cb.grid(row=0, column=1, sticky="w", padx=4, pady=3)
+        form = ttk.Frame(ef)
+        form.grid(row=1, column=0, columnspan=2, sticky="nsew")
+        form.columnconfigure(1, weight=1)
+        hint = ttk.Label(ef, text="", style="Hint.TLabel", wraplength=330, justify="left")
+        hint.grid(row=2, column=0, columnspan=2, sticky="w", padx=4, pady=(6, 0))
+        widgets = {}
+
+        # ---- preview
+        pf = ttk.LabelFrame(body, text="Preview", padding=6)
+        body.add(pf, weight=2)
+        pf.columnconfigure(0, weight=1)
+        pf.rowconfigure(1, weight=1)
+        only = tk.BooleanVar(value=False)
+        ph = ttk.Frame(pf)
+        ph.grid(row=0, column=0, columnspan=2, sticky="ew")
+        info = ttk.Label(ph, text="", font=("Segoe UI", 9, "bold"))
+        info.pack(side="left")
+        ttk.Checkbutton(ph, text="Show only changes", variable=only).pack(side="right")
+        pv = ttk.Treeview(pf, columns=("row", "col", "now", "new"), show="headings", height=10)
+        for c, txt, w, st in (("row", "#", 44, False), ("col", "Column", 140, False),
+                              ("now", "Now", 260, True), ("new", "After the rules", 260, True)):
+            pv.heading(c, text=txt)
+            pv.column(c, width=w, stretch=st, anchor="center" if c == "row" else "w")
+        pv.tag_configure("chg", foreground="#6cb6ff" if self.dark.get() else p["select"])
+        pv.tag_configure("same", foreground=p["hint"])
+        pv.grid(row=1, column=0, sticky="nsew")
+        psb = ttk.Scrollbar(pf, orient="vertical", command=pv.yview)
+        psb.grid(row=1, column=1, sticky="ns")
+        pv.configure(yscrollcommand=psb.set)
+
+        bf = ttk.Frame(win)
+        bf.grid(row=3, column=0, sticky="e", **pad)
+        apply_btn = ttk.Button(bf, text="Apply")
+        apply_btn.pack(side="left", padx=4)
+        ttk.Button(bf, text="Cancel", command=lambda: close()).pack(side="left", padx=4)
+
+        def targets():
+            return list(range(len(self.cols))) if col_var.get() == "All columns" else [self.cols.index(col_var.get())]
+
+        def rows_in_scope():
+            iids = list(self.tree.selection()) if scope.get() == "sel" else list(self.tree.get_children())
+            order = {k: n for n, k in enumerate(self.tree.get_children())}
+            iids.sort(key=lambda k: order.get(k, 0))
+            return iids
+
+        def compute():
+            iids = rows_in_scope()
+            old = [[str(v) for v in (list(self.tree.item(k, "values")) + [""] * len(self.cols))[:len(self.cols)]]
+                   for k in iids]
+            return iids, old, apply_rules(rules, old, self.cols, targets())
+
+        def refresh(*_):
+            pv.delete(*pv.get_children())
+            try:
+                iids, old, new = compute()
+            except ValueError as e:
+                info.config(text=f"⚠ {e}", foreground=p["err"] if "err" in p else "red")
+                apply_btn.config(state="disabled")
+                return
+            info.config(foreground=p["fg"])
+            order = {k: n for n, k in enumerate(self.tree.get_children())}
+            n_chg = 0
+            tg = targets()
+            for k, a, b in zip(iids, old, new):
+                rowno = order.get(k, 0) + 1
+                changed = a != b
+                n_chg += changed
+                for ci in tg:
+                    if a[ci] != b[ci]:
+                        pv.insert("", "end", values=(rowno, self.cols[ci], a[ci], b[ci]), tags=("chg",))
+                    elif not only.get() and (a[ci] or len(tg) == 1):
+                        pv.insert("", "end", values=(rowno, self.cols[ci], a[ci], b[ci]), tags=("same",))
+            info.config(text=f"{n_chg} of {len(iids)} row(s) will change." if iids else
+                        "No rows to change - select rows or choose All shown rows.")
+            apply_btn.config(state="normal" if n_chg else "disabled")
+
+        def fill_list():
+            rl.delete(*rl.get_children())
+            for n, r in enumerate(rules):
+                rl.insert("", "end", iid=str(n), text=BOX_ON if r.get("on", True) else BOX_OFF,
+                          values=(n + 1, rule_text(r)), tags=() if r.get("on", True) else ("off",))
+            if rules:
+                cur["i"] = min(cur["i"], len(rules) - 1)
+                rl.selection_set(str(cur["i"]))
+                rl.see(str(cur["i"]))
+
+        def update_row():
+            i = cur["i"]
+            if 0 <= i < len(rules) and rl.exists(str(i)):
+                rl.item(str(i), values=(i + 1, rule_text(rules[i])))
+
+        def enable_fields():
+            r = rules[cur["i"]]
+            for key, _l, _k, _d, _c, when in RULE_SPECS[r["type"]]:
+                on = when is None or when(r)
+                for w in widgets[key]:
+                    try:
+                        w.configure(state=("readonly" if isinstance(w, ttk.Combobox) else "normal") if on
+                                    else "disabled")
+                    except tk.TclError:
+                        pass
+
+        def build_form():
+            cur["building"] = True
+            for w in form.winfo_children():
+                w.destroy()
+            widgets.clear()
+            if not rules:
+                kind_var.set("")
+                hint.config(text="Add a rule to start.")
+                cur["building"] = False
+                return
+            r = rules[cur["i"]]
+            kind_var.set(r["type"])
+            hint.config(text=RULE_HINTS.get(r["type"], ""))
+            for row_n, (key, label, kind, default, choices, _w) in enumerate(RULE_SPECS[r["type"]]):
+                def setter(v, key=key):
+                    if cur["building"]:
+                        return
+                    rules[cur["i"]][key] = v
+                    update_row()
+                    enable_fields()
+                    refresh()
+                if kind == "bool":
+                    bv = tk.BooleanVar(value=bool(r.get(key, default)))
+                    cb = ttk.Checkbutton(form, text=label, variable=bv)
+                    cb.grid(row=row_n, column=0, columnspan=2, sticky="w", padx=4, pady=2)
+                    bv.trace_add("write", lambda *_, bv=bv, st=setter: st(bv.get()))
+                    widgets[key] = [cb]
+                    cb._var = bv
+                    continue
+                lab = ttk.Label(form, text=label + ":")
+                lab.grid(row=row_n, column=0, sticky="ne" if kind == "lines" else "e", padx=4, pady=2)
+                if kind == "lines":
+                    tx = tk.Text(form, height=6, width=30, wrap="none", background=p["field"], foreground=p["fg"],
+                                 insertbackground=p["fg"], relief="solid", borderwidth=1, font=("Segoe UI", 10))
+                    tx.insert("1.0", str(r.get(key, default)))
+                    tx.grid(row=row_n, column=1, sticky="ew", padx=4, pady=2)
+                    tx.bind("<<Modified>>", lambda e, tx=tx, st=setter: (tx.edit_modified(False),
+                                                                         st(tx.get("1.0", "end-1c"))))
+                    tx.edit_modified(False)
+                    widgets[key] = [tx, lab]
+                    continue
+                sv = tk.StringVar(value=str(r.get(key, default)))
+                if kind in ("choice", "column"):
+                    vals = (["(never)"] + self.cols) if kind == "column" else choices
+                    if kind == "column" and not sv.get():
+                        sv.set("(never)")
+                    w = ttk.Combobox(form, textvariable=sv, values=vals, state="readonly", width=24)
+                    sv.trace_add("write", lambda *_, sv=sv, st=setter, kind=kind:
+                                 st("" if kind == "column" and sv.get() == "(never)" else sv.get()))
+                elif kind == "int":
+                    w = ttk.Spinbox(form, from_=-9999, to=9999, textvariable=sv, width=8)
+                    sv.trace_add("write", lambda *_, sv=sv, st=setter: st(sv.get()))
+                else:
+                    w = ttk.Entry(form, textvariable=sv, width=28)
+                    sv.trace_add("write", lambda *_, sv=sv, st=setter: st(sv.get()))
+                w.grid(row=row_n, column=1, sticky="w" if kind in ("int", "choice", "column") else "ew",
+                       padx=4, pady=2)
+                w._var = sv
+                widgets[key] = [w, lab]
+            cur["building"] = False
+            enable_fields()
+            win.after_idle(fit_sash)
+            first = next((ws[0] for k, ws in widgets.items() if isinstance(ws[0], (ttk.Entry, tk.Text))
+                          and not isinstance(ws[0], ttk.Spinbox)), None)
+            if first is not None:
+                first.focus_set()
+
+        def fit_sash():
+            """Give the rule settings room for all their boxes (Serialize has nine)."""
+            try:
+                win.update_idletasks()
+                need = ef.winfo_reqheight() + 4
+                if body.sashpos(0) < need:
+                    body.sashpos(0, need)
+            except tk.TclError:
+                pass
+
+        def on_pick(_e=None):
+            sel = rl.selection()
+            if sel and int(sel[0]) != cur["i"]:
+                cur["i"] = int(sel[0])
+                build_form()
+
+        def on_click(e):
+            iid = rl.identify_row(e.y)
+            if iid and rl.identify_column(e.x) == "#0":
+                r = rules[int(iid)]
+                r["on"] = not r.get("on", True)
+                rl.item(iid, text=BOX_ON if r["on"] else BOX_OFF, tags=() if r["on"] else ("off",))
+                refresh()
+
+        def on_kind(*_):
+            if cur["building"] or not rules or kind_var.get() == rules[cur["i"]]["type"]:
+                return
+            nr = new_rule(kind_var.get())
+            nr["on"] = rules[cur["i"]].get("on", True)
+            rules[cur["i"]] = nr
+            update_row()
+            build_form()
+            refresh()
+
+        def add():
+            rules.insert(cur["i"] + 1 if rules else 0, new_rule(kind_var.get() or "Replace"))
+            cur["i"] = cur["i"] + 1 if len(rules) > 1 else 0
+            fill_list()
+            build_form()
+            refresh()
+
+        def remove():
+            if rules:
+                del rules[cur["i"]]
+                cur["i"] = max(0, cur["i"] - 1)
+                fill_list()
+                build_form()
+                refresh()
+
+        def move(d):
+            i = cur["i"]
+            j = i + d
+            if rules and 0 <= j < len(rules):
+                rules[i], rules[j] = rules[j], rules[i]
+                cur["i"] = j
+                fill_list()
+                refresh()
+
+        def dup():
+            if rules:
+                rules.insert(cur["i"] + 1, dict(rules[cur["i"]]))
+                cur["i"] += 1
+                fill_list()
+                build_form()
+                refresh()
+
+        for txt, cmd in (("+ Add", add), ("Duplicate", dup), ("Remove", remove), ("↑", lambda: move(-1)),
+                         ("↓", lambda: move(1))):
+            ttk.Button(rb, text=txt, command=cmd, width=len(txt) + 3 if len(txt) > 2 else 3).pack(side="left",
+                                                                                                padx=(0, 4))
+
+        def save_set():
+            name = simpledialog.askstring("Save rule set", "Name for this rule set:", parent=win,
+                                          initialvalue=set_var.get())
+            if not name or not name.strip():
+                return
+            name = name.strip()
+            sets[name] = [dict(r) for r in rules]
+            save_settings(rule_sets=sets)
+            set_cb.config(values=sorted(sets))
+            set_var.set(name)
+            self.say(f"Saved rule set '{name}'.")
+
+        def load_set(*_):
+            name = set_var.get()
+            if name in sets:
+                rules[:] = [dict(r) for r in sets[name] if r.get("type") in RULE_SPECS]
+                cur["i"] = 0
+                fill_list()
+                build_form()
+                refresh()
+
+        def del_set():
+            name = set_var.get()
+            if name in sets and messagebox.askyesno("Rule set", f"Delete the rule set '{name}'?", parent=win):
+                del sets[name]
+                save_settings(rule_sets=sets)
+                set_cb.config(values=sorted(sets))
+                set_var.set("")
+
+        ttk.Button(top, text="Save as…", command=save_set).pack(side="left", padx=4)
+        ttk.Button(top, text="Delete", command=del_set).pack(side="left")
+        ttk.Label(top, text="Tick or untick a rule to try it with and without.", style="Hint.TLabel").pack(
+            side="left", padx=12)
+        set_var.trace_add("write", load_set)
+
+        def remember():
+            save_settings(rules_last=[dict(r) for r in rules],
+                          rules_col=col_var.get() if col_var.get() in self.cols else "")
+
+        def close():
+            remember()
+            win.destroy()
+
+        def ok(*_):
+            try:
+                iids, old, new = compute()
+            except ValueError as e:
+                messagebox.showerror("Rules", str(e), parent=win)
+                return
+            changes = [(k, b) for k, a, b in zip(iids, old, new) if a != b]
+            if not changes:
+                return
+            self._push()
+            for k, b in changes:
+                self.tree.item(k, values=b)
+            remember()
+            win.destroy()
+            self.update_preview()
+            self.say(f"Rules changed {len(changes)} row(s). Ctrl+Z to undo.")
+
+        apply_btn.config(command=ok)
+        rl.bind("<<TreeviewSelect>>", on_pick)
+        rl.bind("<Button-1>", on_click, add="+")
+        rl.bind("<Delete>", lambda e: remove())
+        kind_var.trace_add("write", on_kind)
+        for v in (col_var, scope, only):
+            v.trace_add("write", refresh)
+        win.bind("<Control-Return>", ok)
+        win.bind("<Escape>", lambda e: close())
+        win.protocol("WM_DELETE_WINDOW", close)
+        fill_list()
+        build_form()
+        refresh()
+        win.geometry("1000x740")
         return "break"
 
     def del_rows(self):
@@ -3829,6 +4607,7 @@ class App(tk.Tk):
             "Ctrl+D / Del\t\tduplicate / delete rows\n"
             "Ctrl+I\t\t\tIterate (continue a series)\n"
             "Ctrl+H\t\t\tFind and replace\n"
+            "Ctrl+R\t\t\tRules (change many labels)\n"
             "Ctrl+F\t\t\tSearch\n"
             "Ctrl+Z / Ctrl+Y\t\tUndo / Redo\n\n"
             "SELECTING\n"

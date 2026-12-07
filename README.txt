@@ -58,6 +58,14 @@ How to use
        the label, with a live picture of the label. Paste a column from
        Excel into a cell to fill the lines below it; "ToR 1 - PS1" is split
        into SUT/Device "ToR 1" and PSU "PS1".
+     Rules… (Ctrl+R) changes many labels at once, like the ReNamer tool:
+       a list of rules that run top to bottom - Insert, Delete, Remove,
+       Replace, RegEx, Case, Serialize (numbering, can restart when another
+       column changes), Padding, Strip, Clean up, Rearrange and Mapping.
+       Pick one column or all, the selected rows or all shown rows. The
+       window shows every change before you Apply; tick a rule off to try
+       without it. Save a list as a rule set to use it again. One Ctrl+Z
+       undoes it all.
      Undo / Redo (Ctrl+Z / Ctrl+Y) cover every change to the table.
      Right-click a row for a menu: edit, add a row below, duplicate, iterate,
        fill, find and replace, copy / cut / paste, print only those rows, delete.
