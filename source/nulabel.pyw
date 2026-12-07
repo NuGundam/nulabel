@@ -1709,10 +1709,13 @@ def driver_popup_progress(hwnd):
                 fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  text  hwnd={hwnd} {joined[:200]!r}\n")
         except OSError:
             pass
-    m = re.search(r"(\d+)\s*/\s*(\d+)", joined)
+    # "3  /  6  25  %": label 3 of 6, 25 % of it sent. The popup's small twin reads "3  /  25  %  ...  6":
+    # a "k / n" followed by % is a percentage, not a page count, so it is skipped.
+    m = next((m for m in re.finditer(r"(\d+)\s*/\s*(\d+)(?!\d)(?!\s*%)", joined)
+              if 1 <= int(m.group(1)) <= int(m.group(2)) <= 9999), None)
     if not m:
         return None
-    p = re.search(r"(\d+)\s*%", joined)
+    p = re.search(r"(\d+)\s*%", joined[m.end():]) or re.search(r"(\d+)\s*%", joined)
     return int(m.group(1)), int(m.group(2)), int(p.group(1)) if p else None
 
 
@@ -4494,7 +4497,8 @@ class App(tk.Tk):
             per = len_mm / 45.0 + (0.9 if cuts else 0.25)
             lead = 1.5  # the printer feeds some tape and warms up before the first label
             t = {"t0": time.time(), "seen": False, "gone": False, "shown": 0, "fades": {}, "frame": 0,
-                 "closing": False, "after": [], "popups": set(), "drv": None}
+                 "closing": False, "after": [], "popups": set(), "drv": None,
+                 "page": 0, "pages": 0, "page_t": {}, "popup_seen": False, "popup_gone": False}
 
             def show_popups():
                 """Give the driver's own progress popup back (it has Resume / Cancel for printer errors)."""
@@ -4597,18 +4601,36 @@ class App(tk.Tk):
                     return
                 t["frame"] += 1
                 # the driver's own popup: hide it, and read how far the printer really is
-                for h in driver_popups(printer):
+                # The popup says which label it is on ("3 / 6"); its % is only how much of that label has
+                # been sent, the printing takes longer. So a label is done when the next one starts.
+                now = time.time()
+                pops = driver_popups(printer)
+                for h in pops:
                     if h not in t["popups"]:
                         set_popup_visible(h, False)
                         t["popups"].add(h)
                     pr = driver_popup_progress(h)
-                    if pr and pr[1]:
-                        page, pages, pct = pr
-                        got = pages if (pct or 0) >= 100 else page - 1
-                        t["drv"] = max(t["drv"] or 0, min(n, round(got * n / pages)))
-                est = int(max(0.0, time.time() - t["t0"] - lead) / per)
-                if t["drv"] is not None:  # the printer says how far it is; the estimate only helps at the end
-                    target = min(n, max(t["drv"], est)) if t["gone"] else min(n - 1, t["drv"])
+                    if pr:
+                        page, pages, _pct = pr
+                        if page > t["page"]:
+                            t["page"], t["pages"] = page, pages
+                            t["page_t"].setdefault(page, now)
+                        t["drv"] = max(t["drv"] or 0, min(n - 1, round((t["page"] - 1) * n / max(1, t["pages"]))))
+                if pops:
+                    t["popup_seen"] = True
+                elif t["popup_seen"]:
+                    t["popup_gone"] = True  # the driver closes its popup when the last label is out
+                est = int(max(0.0, now - t["t0"] - lead) / per)
+                if t["drv"] is not None:  # the printer says how far it is
+                    target = min(n - 1, t["drv"])
+                    if t["gone"] and t["popup_gone"]:
+                        target = n
+                    elif t["gone"] and t["page"] >= t["pages"]:  # last label: wait as long as the others took
+                        starts = sorted(t["page_t"].items())
+                        gaps = [b[1] - a[1] for a, b in zip(starts, starts[1:]) if b[0] == a[0] + 1]
+                        took = (sum(gaps) / len(gaps)) if gaps else per
+                        if now - t["page_t"].get(t["page"], now) >= took:
+                            target = n
                 else:
                     target = min(n, est) if t["gone"] else min(n - 1, est)
                 while t["shown"] < target:  # labels finished since the last frame start fading
