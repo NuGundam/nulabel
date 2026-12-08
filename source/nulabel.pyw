@@ -249,6 +249,7 @@ TIPS = {
     "Save preset…": "Save the table rows and batch settings under a name, to load again later.",
     "Delete preset": "Delete the selected preset file.",
     "🌙 Dark mode": "Switch between light and dark colours (remembered).",
+    "?": "Keyboard shortcuts, check for updates, and the nulabel version.",
     # import bar
     "📊 Import Excel / CSV…": "Load rows from an Excel (.xlsx) or CSV file. Columns are matched by their header "
                               "names; a file with several jobs separated by title rows lets you pick sections.",
@@ -2314,6 +2315,55 @@ def split_sections(rows, fields):
 
 # ---------------------------------------------------------------- themes ----
 SETTINGS_FILE = os.path.join(HERE, "settings.json")
+
+# ---------------------------------------------------------------- update check (notify only)
+# nulabel never downloads or runs anything: it only reads the latest release's version number from GitHub
+# and, if it is newer, offers to open the release page in the browser. Nothing about the user is sent.
+UPDATE_REPO = "NuGundam/nulabel"
+RELEASES_URL = f"https://github.com/{UPDATE_REPO}/releases/latest"
+UPDATE_EVERY = 24 * 3600  # seconds between automatic checks
+
+
+def version_tuple(v):
+    """'v1.8.0' / '1.8' -> (1, 8, 0). Anything that isn't a version -> ()."""
+    m = re.fullmatch(r"\s*v?(\d+(?:\.\d+){0,3})\s*", str(v or ""))
+    if not m:
+        return ()
+    t = tuple(int(x) for x in m.group(1).split("."))
+    return t + (0,) * (3 - len(t)) if len(t) < 3 else t
+
+
+def update_check_allowed(cfg=None):
+    """Off if the user turned it off, or a lab sets NULABEL_NO_UPDATE_CHECK=1 / "update_check": false."""
+    if os.environ.get("NULABEL_NO_UPDATE_CHECK", "").strip() not in ("", "0"):
+        return False
+    cfg = load_settings() if cfg is None else cfg
+    return cfg.get("update_check", True) is not False
+
+
+def fetch_latest_release(proxy="", timeout=6):
+    """(version_tuple, tag) of the latest GitHub release. Raises OSError / ValueError when it can't tell.
+    Reads where github.com/<repo>/releases/latest redirects to (…/releases/tag/v1.8.0): unlike the GitHub
+    API this isn't rate-limited per network, which matters behind a company proxy where everyone shares
+    one address. Uses the Windows / environment proxy settings, or `proxy` (host:port) if given."""
+    import urllib.request
+    handlers = []
+    if proxy:
+        p = proxy if "://" in proxy else "http://" + proxy
+        handlers.append(urllib.request.ProxyHandler({"https": p, "http": p}))
+    opener = urllib.request.build_opener(*handlers)
+    req = urllib.request.Request(RELEASES_URL, method="HEAD", headers={"User-Agent": "nulabel-update-check"})
+    with opener.open(req, timeout=timeout) as r:
+        final = r.geturl()
+    m = re.match(r"https://github\.com/" + re.escape(UPDATE_REPO) + r"/releases/tag/([^/?#]+)$", final)
+    if not m:
+        raise ValueError("no release found")
+    import urllib.parse
+    tag = urllib.parse.unquote(m.group(1))[:40]
+    vt = version_tuple(tag)
+    if not vt:
+        raise ValueError(f"'{tag}' isn't a version")
+    return vt, tag
 PALETTES = {
     "light": {"bg": "#f0f0f0", "fg": "#000000", "field": "#ffffff", "hint": "#666666", "ok": "#008844",
               "err": "#cc0000", "canvas": "#d9d9d9", "caption": "#444444", "select": "#0078d7",
@@ -2408,6 +2458,7 @@ class App(tk.Tk):
         self.bind_all("<F1>", lambda e: self.show_shortcuts())
         self.bind_all("<Control-h>", lambda e: self.replace_dialog())
         self.bind_all("<Control-r>", lambda e: self.rules_dialog())
+        self.after(4000, self._auto_update_check)
 
     # ---------------------------------------------------------- layout
     def _build(self):
@@ -2423,6 +2474,8 @@ class App(tk.Tk):
         self.tpl_cb.pack(side="left", padx=4)
         self.tpl_cb.bind("<<ComboboxSelected>>", lambda e: self._template_picked())
         ttk.Button(r0, text="Open folder", command=lambda: os.startfile(TEMPLATE_DIR)).pack(side="left", padx=2)
+        self.help_btn = ttk.Button(r0, text="?", width=3, command=self._help_menu)
+        self.help_btn.pack(side="right", padx=(2, 0))
         ttk.Checkbutton(r0, text="🌙 Dark mode", variable=self.dark,
                         command=self.apply_theme).pack(side="right", padx=4)
         self.tpl_info = ttk.Label(r0, text="", style="Hint.TLabel")
@@ -4597,6 +4650,128 @@ class App(tk.Tk):
                      "Pick a preset to start from that instead.")
         except (tk.TclError, KeyError, ValueError, TypeError):
             pass
+
+    # ---------------------------------------------------------- help menu / update check
+    def _help_menu(self):
+        p = self.pal
+        m = tk.Menu(self, tearoff=0, background=p["field"], foreground=p["fg"],
+                    activebackground=p["select"], activeforeground=p["selectfg"])
+        m.add_command(label="Keyboard shortcuts", accelerator="F1", command=self.show_shortcuts)
+        m.add_separator()
+        m.add_command(label="Check for updates now", command=lambda: self.check_updates(manual=True))
+        auto = tk.BooleanVar(value=update_check_allowed())
+        locked = os.environ.get("NULABEL_NO_UPDATE_CHECK", "").strip() not in ("", "0")
+
+        def toggle():
+            save_settings(update_check=bool(auto.get()))
+            self.say("nulabel will check for updates once a day." if auto.get()
+                     else "Automatic update checks are off.")
+        m.add_checkbutton(label="Check for updates once a day" + ("  (off for this PC)" if locked else ""),
+                          variable=auto, command=toggle, state="disabled" if locked else "normal")
+        m._auto = auto
+        m.add_command(label="Update proxy…", command=self._set_update_proxy)
+        m.add_command(label="Open the releases page", command=lambda: self._open_url(RELEASES_URL))
+        m.add_separator()
+        m.add_command(label=f"nulabel v{VERSION}", state="disabled")
+        b = self.help_btn
+        try:
+            m.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
+        finally:
+            m.grab_release()
+
+    def _open_url(self, url):
+        import webbrowser
+        webbrowser.open(url)
+
+    def _set_update_proxy(self):
+        cur = load_settings().get("update_proxy", "")
+        v = simpledialog.askstring(
+            "Update proxy", "Only needed if your network can't reach GitHub directly.\n"
+                            "Proxy for the update check (host:port), or leave empty to use the Windows "
+                            "settings:", initialvalue=cur, parent=self)
+        if v is not None:
+            save_settings(update_proxy=v.strip())
+
+    def _auto_update_check(self):
+        cfg = load_settings()
+        if not update_check_allowed(cfg):
+            return
+        try:
+            last = float(cfg.get("update_last", 0))
+        except (TypeError, ValueError):
+            last = 0
+        import time as _t
+        if _t.time() - last < UPDATE_EVERY:
+            return
+        self.check_updates(manual=False)
+
+    def check_updates(self, manual=False):
+        """Ask GitHub for the latest version in the background; tell the user only if it is newer
+        (or, when asked from the menu, what was found)."""
+        if getattr(self, "_upd_running", False):
+            return
+        self._upd_running = True
+        import threading
+        import time as _t
+        box = {}
+        proxy = load_settings().get("update_proxy", "")
+
+        def work():
+            try:
+                box["res"] = fetch_latest_release(proxy)
+            except Exception as e:  # noqa: BLE001 - any failure just means "couldn't check"
+                box["err"] = e
+
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+        if manual:
+            self.say("Checking for updates…")
+
+        def poll():
+            if th.is_alive():
+                self.after(200, poll)
+                return
+            self._upd_running = False
+            if "err" in box:
+                if manual:
+                    if messagebox.askyesno(
+                            "Check for updates",
+                            f"Couldn't reach GitHub to check for updates.\n\n({box['err']})\n\n"
+                            "If your network needs a proxy, you can set one now. Set a proxy?", parent=self):
+                        self._set_update_proxy()
+                return  # automatic check: stay quiet and try again another day
+            save_settings(update_last=_t.time())
+            vt, tag = box["res"]
+            if vt > version_tuple(VERSION):
+                if manual or load_settings().get("update_skip") != tag:
+                    self._update_found(tag)
+            elif manual:
+                messagebox.showinfo("Check for updates", f"nulabel v{VERSION} is the latest version.", parent=self)
+        self.after(200, poll)
+
+    def _update_found(self, tag):
+        win = self._toplevel()
+        win.title("Update available")
+        win.resizable(False, False)
+        ttk.Label(win, text=f"nulabel {tag.lstrip('v')} is available.", font=("Segoe UI", 11, "bold")).pack(
+            anchor="w", padx=14, pady=(14, 2))
+        ttk.Label(win, text=f"You have v{VERSION}. The release page has the setup and the zip, and what's new.\n"
+                            "nulabel doesn't download anything itself.", justify="left").pack(
+            anchor="w", padx=14, pady=(0, 10))
+        bf = ttk.Frame(win)
+        bf.pack(fill="x", padx=14, pady=(0, 14))
+
+        def go():
+            self._open_url(RELEASES_URL)
+            win.destroy()
+
+        def skip():
+            save_settings(update_skip=tag)
+            win.destroy()
+        ttk.Button(bf, text="Open the release page", command=go).pack(side="left")
+        ttk.Button(bf, text="Skip this version", command=skip).pack(side="left", padx=6)
+        ttk.Button(bf, text="Later", command=win.destroy).pack(side="left")
+        win.bind("<Escape>", lambda e: win.destroy())
 
     def show_shortcuts(self):
         messagebox.showinfo("nulabel shortcuts", (

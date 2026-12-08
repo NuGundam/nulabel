@@ -69,6 +69,16 @@ How to use
      Undo / Redo (Ctrl+Z / Ctrl+Y) cover every change to the table.
      Right-click a row for a menu: edit, add a row below, duplicate, iterate,
        fill, find and replace, copy / cut / paste, print only those rows, delete.
+
+Update check
+  Once a day nulabel asks GitHub what the latest version is. If it is newer,
+  a small window offers to open the release page. nulabel never downloads or
+  runs anything itself, and sends nothing about you.
+  The ? button (top right) has Check for updates now, an on/off switch, and
+  Update proxy... for networks that can't reach GitHub directly.
+  To turn the check off for everyone on a PC, set the environment variable
+  NULABEL_NO_UPDATE_CHECK=1, or put "update_check": false in settings.json
+  next to nulabel.exe.
      Ctrl+C / Ctrl+X / Ctrl+V copy, cut and paste rows (also to and from Excel).
      Replace… (Ctrl+H) finds and replaces text, e.g. SW1 -> SW2, in the
        selected rows or all rows, in one column or all.

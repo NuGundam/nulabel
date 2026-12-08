@@ -83,6 +83,9 @@ signed with a code-signing certificate.
 - **Rules…** (Ctrl+R) to change many labels at once, ReNamer-style: an ordered list of Insert, Delete,
   Replace, RegEx, Case, Serialize, Padding, Strip, Clean up, Rearrange and Mapping rules with a live
   before/after preview; save lists as rule sets.
+- **Update check** (notify only): once a day it reads the latest release number from GitHub and offers to
+  open the release page. It never downloads or runs anything. Turn it off in the **?** menu, with
+  `NULABEL_NO_UPDATE_CHECK=1`, or with `"update_check": false` in `settings.json`.
 - Presets (a *Basic* starter per template), Iterate (continue numbering, incl. racks),
   Fill column, search, sortable columns, undo/redo, section import from Excel/CSV,
   duplicate-port highlighting, light and dark mode.
