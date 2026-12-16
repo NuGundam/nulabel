@@ -985,6 +985,24 @@ class FlowFrame(ttk.Frame):
             self.configure(height=h)
 
 
+def copies_hint(name, fields):
+    """What "Copies per label" means for this kind of label (shown next to the box)."""
+    n = name.lower()
+    if field_groups(fields):
+        return "1 = one set per PDU"
+    if "power" in n:
+        return "2 = one per cord end"
+    if any(k in n for k in ("cat5", "cat6", "cable", "wrap", "flag", "fiber", "qsfp", "sfp")):
+        return "2 = one per cable end"
+    if any(k in n for k in ("device", "plate", "tag", "rack")):
+        return "2 = front and back"
+    if "strip" in n:
+        return "1 = one per strip"
+    if "notice" in n or "warn" in n:
+        return "how many of each sign"
+    return "how many of each label"
+
+
 def field_groups(fields):
     """Fields that repeat in groups, e.g. 'Outlet A', 'SUT/Device A', 'PSU A', 'Outlet B', ... ->
     (bases, keys, {key: {base: field}}, other fields), or None when the template has no such groups."""
@@ -2535,7 +2553,8 @@ class App(tk.Tk):
 
         ttk.Label(g, text="Copies per label:").grid(row=1, column=0, sticky="e", **pad)
         ttk.Spinbox(g, from_=1, to=50, textvariable=self.v["copies"], width=5).grid(row=1, column=1, sticky="w", **pad)
-        ttk.Label(g, text="2 = one per cable end", style="Hint.TLabel").grid(row=1, column=2, sticky="w")
+        self.copies_hint = ttk.Label(g, text="", style="Hint.TLabel")  # text set in load_template
+        self.copies_hint.grid(row=1, column=2, sticky="w")
         ttk.Label(g, text="Order:").grid(row=1, column=3, sticky="e", **pad)
         of = ttk.Frame(g)
         of.grid(row=1, column=4, columnspan=2, sticky="w")
@@ -2733,10 +2752,16 @@ class App(tk.Tk):
             dx, dy = (int(v) for v in self.tk.splitlist(self.tk.call("::tk::PreciseScrollDeltas", e.delta)))
         except (tk.TclError, ValueError):
             return "break"
-        step = 15
+        page = getattr(w, "_wheel_page", None)
+        step = 60 if page else 15
         ax, ay = self._tp_acc.get(str(w), (0, 0))
         ax, ay = ax - dx, ay - dy
         ux, uy = int(ax / step), int(ay / step)
+        if page:
+            if uy:
+                page(1 if uy > 0 else -1)
+            self._tp_acc[str(w)] = (0, ay - uy * step)
+            return "break"
         try:
             if uy:
                 w.yview_scroll(uy, "units")
@@ -2755,6 +2780,10 @@ class App(tk.Tk):
         if w is None:
             return "break"
         steps = -1 if e.delta > 0 else 1
+        if getattr(w, "_wheel_page", None):
+            if not horizontal:
+                w._wheel_page(steps)
+            return "break"
         if abs(e.delta) >= 240:
             steps *= abs(e.delta) // 120
         if isinstance(w, ttk.Spinbox) or w.winfo_class() in ("TSpinbox", "Spinbox"):
@@ -2765,8 +2794,11 @@ class App(tk.Tk):
             return "break"  # never change a drop-down's value by accident
         if w.winfo_class() == "Canvas":
             steps *= 4  # canvases scroll in 15 px units
+        over = w
         while w is not None:
             if isinstance(w, (ttk.Treeview, tk.Canvas, tk.Listbox, tk.Text)):
+                if isinstance(w, tk.Canvas) and w is not over and str(w.cget("yscrollincrement")) not in ("", "0"):
+                    steps *= 4  # over a box inside a scrolling form: same speed as over the form itself
                 try:
                     (w.xview_scroll if horizontal else w.yview_scroll)(steps, "units")
                 except tk.TclError:
@@ -2920,6 +2952,7 @@ class App(tk.Tk):
             self.renderer = LabelRenderer(tpl.xml)
         except Exception:  # noqa: BLE001 - preview is best effort
             self.renderer = None
+        self.copies_hint.config(text=copies_hint(name, tpl.fields))
         self.cols = tpl.fields + [NOTE]
         self.tree.delete(*self.all_iids())
         self._order = None
@@ -4108,7 +4141,7 @@ class App(tk.Tk):
         body.pack(fill="both", expand=True)
         body.columnconfigure(0, weight=1)
         body.rowconfigure(0, weight=1)
-        cv = tk.Canvas(body, background=self.pal["bg"], highlightthickness=0)
+        cv = tk.Canvas(body, background=self.pal["bg"], highlightthickness=0, yscrollincrement=15)
         ys = ttk.Scrollbar(body, orient="vertical", command=cv.yview)
         cv.configure(yscrollcommand=ys.set)
         cv.grid(row=0, column=0, sticky="nsew")
@@ -4122,6 +4155,7 @@ class App(tk.Tk):
         pcap.pack(anchor="w")
         pc = tk.Canvas(pf, background=self.pal["canvas"], highlightthickness=0, width=260, height=520)
         pc.pack(fill="both", expand=True)
+        ttk.Label(pf, text="Scroll on the picture for the next label.", style="Hint.TLabel").pack(anchor="w")
 
         def wide(b):
             vals = [d[fidx[by[k][b]]] for d in data for k in keys if b in by[k]]
@@ -4203,6 +4237,18 @@ class App(tk.Tk):
                 see(e)
             return "break"
 
+        def step_label(d):
+            """Wheel over the picture: next / previous label (after the last comes the first), and the
+            cursor goes to the same cell of that label so the list on the left follows."""
+            if len(data) < 2:
+                return
+            k = (state["cur"] + d) % len(data)
+            f = win.focus_get()
+            at, cc = next(((j % len(keys), c) for j, (_k, _key, line) in enumerate(lines)
+                           for c, e in enumerate(line) if e is not None and e is f), (0, 0))
+            show_label(k)
+            go(k * len(keys) + at, cc)
+
         def see(e):
             win.update_idletasks()
             h = max(1, inner.winfo_height())
@@ -4275,7 +4321,7 @@ class App(tk.Tk):
         win.protocol("WM_DELETE_WINDOW", cancel)
         win.bind("<Escape>", cancel)
         win.bind("<Control-Return>", ok)
-        win.bind("<MouseWheel>", lambda e: cv.yview_scroll(int(-e.delta / 120) * 3, "units"))
+        pc._wheel_page = step_label  # the app-wide wheel handler scrolls the list on the left itself
         pc.bind("<Configure>", lambda e: show_label(state["cur"]))
         build()
         win.update_idletasks()

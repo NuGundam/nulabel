@@ -58,6 +58,7 @@ How to use
        the label, with a live picture of the label. Paste a column from
        Excel into a cell to fill the lines below it; "ToR 1 - PS1" is split
        into SUT/Device "ToR 1" and PSU "PS1".
+       Scroll the mouse wheel on the picture to go to the next label.
      Rules… (Ctrl+R) changes many labels at once, like the ReNamer tool:
        a list of rules that run top to bottom - Insert, Delete, Remove,
        Replace, RegEx, Case, Serialize (numbering, can restart when another
@@ -109,7 +110,8 @@ Update check
      for Z→A. Sorting changes the print order too. Ctrl+Z undoes it.
      Picking a template loads its preset automatically (the one you used
      last for that template); its presets are listed first in Preset.
-  4. Copies per label: 2 = one per cable end.
+  4. Copies per label: 2 = one per cable end. The hint next to the box
+     changes with the type of label.
      Hover over any button, box or setting for a short explanation of it.
      Preview > Label view draws every label the way P-touch shows it.
      Zoom with the Zoom box. Click a label to jump to its row, or select
