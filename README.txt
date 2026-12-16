@@ -165,6 +165,12 @@ Update check
      On a PT-P910BT, P900, P900W or P950NW it also shows the battery (full,
      half, low, needs charging) and whether the power adapter is connected,
      and warns before printing on a low battery without the adapter.
+     Tape left is an estimate: the printer can't measure it, so nulabel counts
+     what it prints, for each tape width and colour. Click New cassette when
+     you put in a full one, or Tape left... for a partly used one (or a
+     cassette that isn't 8 m). It warns when a job probably won't fit, and
+     never stops you from printing. Labels printed from P-touch Editor, a
+     phone or another PC aren't counted.
      Print won't start until it is fixed (Retry re-checks), so no job gets
      stuck. Jobs already stuck in the queue can be cleared from the same place.
      After printing, the job is followed until it has left the printer. If the
