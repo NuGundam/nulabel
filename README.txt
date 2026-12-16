@@ -176,6 +176,14 @@ Update check
      After printing, the job is followed until it has left the printer. If the
      printer stops it part-way (tape ran out, cover opened...) a message says
      why, what is needed, and lets you try again or cancel the job.
+     Resume: if a job stops part-way, choose Resume and set the last label that
+     came out complete; only the rest is printed. Print... > Resume last print...
+     does the same at any time until nulabel is closed. Use it when the printer
+     doesn't report the problem: a PT-P910BT can't tell that the tape ran out
+     or that the cover is open.
+     Tape stuck? shows how to get the tape out safely. Don't pull on the tape.
+     The printer has no separate cut command; on a PT-P910BT, press its power
+     button twice quickly to eject and cut the last label (not when jammed).
      The preview header shows how much tape the job needs (a cassette is 8 m).
      Over Bluetooth or the network the cassette can't be read; the tool then
      only reminds you which tape to load and still watches the print job.

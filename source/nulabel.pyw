@@ -300,6 +300,9 @@ TIPS = {
     "Teach cut settings…": "One-time setup for a new printer model: the printer's own settings window opens a few "
                            "times and you tick one option each time, so the tool learns where its cut settings live.",
     "Re-teach cut settings…": "Learn this printer model's cut settings again.",
+    "Resume last print…": "Print the rest of the last job, starting after the last label that came out fine. "
+                          "Available until nulabel is closed.",
+    "Tape stuck?": "How to get the tape out without damaging the printer.",
     "New cassette": "Click this when you put in a new, full cassette: the tape-left estimate starts again.",
     "Tape left…": "Type in how much tape is left on a partly used cassette, or the length of a cassette that "
                   "isn't 8 m. nulabel only counts labels it prints itself.",
@@ -1978,6 +1981,21 @@ def tape_problem(status, need_mm, printer="The printer"):
         return (f"The printer reports an error (code {e1:02X}/{e2:02X}).",
                 "Switch it off and on again, and check the cassette and cover.")
     return None
+
+
+def tape_stuck_help(printer):
+    """How to get tape out without hurting the printer (Brother's steps). There is no cut command: the
+    printer only cuts while it prints, and feeding more tape into a jam makes it worse."""
+    eject = ("press the printer's power button twice quickly. It ejects and cuts the last label."
+             if re.search(r"P910", printer, re.I) else
+             "use the printer's own feed / cut button (see its manual).")
+    return ("Don't pull on the tape while the cassette is in the printer.\n\n"
+            f"Not jammed, the label just wasn't cut: {eject}\n\n"
+            "Jammed, or the tape doesn't move:\n"
+            "1. Open the cover and lift the cassette straight up.\n"
+            "2. Gently free the jammed tape, then cut off the damaged part with scissors.\n"
+            "3. If the ink ribbon is torn, use a new cassette. If it is only loose, wind it back onto its spool.\n"
+            "4. Check that the tape end goes through the tape guide, put the cassette back and close the cover.")
 
 
 # ---- how much tape is left: the printer can't tell, so nulabel counts what it prints itself.
@@ -5120,16 +5138,18 @@ class App(tk.Tk):
             return
         self._write_labels(out_dir, base)
 
-    def print_dialog(self, only_selected=False):
-        """Print straight to the label printer: every label, cut options, live preview."""
+    def print_dialog(self, only_selected=False, resume=None):
+        """Print straight to the label printer: every label, cut options, live preview.
+        resume = self._last_print: print the rest of that job, from the label after the last good one."""
         import base64
         if not self.tpl or not getattr(self, "renderer", None):
             return
         try:
-            recs_all = self.records()
+            recs_all = resume["recs"] if resume else self.records()
         except (ValueError, KeyError):
             messagebox.showwarning("Print", "Check the copies / racks values.")
             return
+        last = getattr(self, "_last_print", None)
         if not recs_all:
             messagebox.showwarning("Print", "Add at least one row.")
             return
@@ -5147,7 +5167,7 @@ class App(tk.Tk):
                 n += 1
         sel_rows = {mapping[i] for i in self.tree.selection() if i in mapping}
         recs_sel = [rc for rc in recs_all if rc.get("_row") in sel_rows]
-        r = self.renderer
+        r = resume["renderer"] if resume else self.renderer
         tape_mm, len_mm = r.tape_pt / 72 * 25.4, r.length_pt / 72 * 25.4
         st = load_settings()
 
@@ -5159,7 +5179,7 @@ class App(tk.Tk):
                 return None
 
         win = self._toplevel(maximizable=True)
-        win.title("Print labels")
+        win.title("Resume printing" if resume else "Print labels")
         win.minsize(820, 520)
         win.geometry("980x620")
         left = ttk.Frame(win, padding=(12, 10, 6, 10))
@@ -5168,13 +5188,15 @@ class App(tk.Tk):
         right.pack(side="left", fill="both", expand=True, padx=(6, 12), pady=10)
         pad = dict(pady=3)
 
-        ttk.Label(left, text=f"{self.tpl.name}", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        ttk.Label(left, text=resume["name"] if resume else f"{self.tpl.name}",
+                  font=("Segoe UI", 10, "bold")).pack(anchor="w")
         ttk.Label(left, text=f"Tape {tape_mm:.0f} mm  •  label {len_mm:.0f} mm", style="Hint.TLabel").pack(anchor="w")
 
         pf = ttk.Frame(left)
         pf.pack(fill="x", pady=(10, 2))
         ttk.Label(pf, text="Printer:").pack(side="left")
-        pv = tk.StringVar(value=st.get("printer") if st.get("printer") in printers else printers[0])
+        want = resume["printer"] if resume else st.get("printer")
+        pv = tk.StringVar(value=want if want in printers else printers[0])
         pcb = ttk.Combobox(pf, textvariable=pv, values=printers, state="readonly", width=28)
         pcb.pack(side="left", padx=4)
 
@@ -5182,13 +5204,52 @@ class App(tk.Tk):
                              else "all")
         wf = ttk.LabelFrame(left, text="Labels to print", padding=6)
         wf.pack(fill="x", **pad)
-        ttk.Radiobutton(wf, text=f"All labels ({len(recs_all)})", value="all", variable=which,
-                        command=lambda: redraw()).pack(anchor="w")
-        rb = ttk.Radiobutton(wf, text=f"Only the selected rows ({len(recs_sel)} labels)", value="sel",
-                             variable=which, command=lambda: redraw())
-        rb.pack(anchor="w")
-        if not recs_sel:
-            rb.state(["disabled"])
+        good_v = tk.StringVar(value="0")
+
+        def good():
+            """Resume: how many labels came out fine."""
+            try:
+                return max(0, min(len(recs_all) - 1, int(good_v.get())))
+            except ValueError:
+                return 0
+
+        def chosen():
+            """The labels this window prints."""
+            if resume:
+                return recs_all[good():]
+            return recs_all if which.get() == "all" else recs_sel
+
+        if resume:
+            good_v.set(str(max(0, min(len(recs_all) - 1, resume["shown"]))))
+            gf = ttk.Frame(wf)
+            gf.pack(anchor="w")
+            ttk.Label(gf, text="Last good label:").pack(side="left")
+            sp_good = ttk.Spinbox(gf, from_=0, to=len(recs_all) - 1, width=5, textvariable=good_v)
+            sp_good.pack(side="left", padx=6)
+            ttk.Label(gf, text=f"of {len(recs_all)}").pack(side="left")
+            res_lbl = ttk.Label(wf, text="", wraplength=330, justify="left")
+            res_lbl.pack(anchor="w", pady=(4, 0))
+            ttk.Label(wf, style="Hint.TLabel", wraplength=330, justify="left", text=(
+                "Check the labels that came out and set the last one that is complete (0 = none). The number is "
+                "nulabel's best guess.")).pack(anchor="w", pady=(2, 0))
+
+            def good_changed(*_):
+                g, tot = good(), len(recs_all)
+                res_lbl.config(text=f"Prints label {g + 1} to {tot} ({tot - g} label(s))." if tot - g > 1
+                               else f"Prints label {tot} only.")
+                redraw()
+            good_v.trace_add("write", good_changed)
+        else:
+            ttk.Radiobutton(wf, text=f"All labels ({len(recs_all)})", value="all", variable=which,
+                            command=lambda: redraw()).pack(anchor="w")
+            rb = ttk.Radiobutton(wf, text=f"Only the selected rows ({len(recs_sel)} labels)", value="sel",
+                                 variable=which, command=lambda: redraw())
+            rb.pack(anchor="w")
+            if not recs_sel:
+                rb.state(["disabled"])
+            if last:
+                ttk.Button(wf, text="Resume last print…", command=lambda: (
+                    win.destroy(), self.print_dialog(resume=last))).pack(anchor="w", pady=(4, 0))
 
         # cut options (defaults: last used for this printer, else the driver's own settings)
         cf = ttk.LabelFrame(left, text="Cutting", padding=6)
@@ -5376,7 +5437,7 @@ class App(tk.Tk):
             """The estimate under the tape line. Hidden while the wrong tape (or none) is loaded."""
             if state.get("printing"):
                 return
-            recs = recs_all if which.get() == "all" else recs_sel
+            recs = chosen()
             if not state.get("tape_known"):
                 left_lbl.pack_forget()
                 new_btn.pack_forget()
@@ -5480,8 +5541,9 @@ class App(tk.Tk):
                 y = max(0, min(win.winfo_y(), win.winfo_screenheight() - need - 80))
                 win.geometry(f"{win.winfo_width()}x{need}+{win.winfo_x()}+{y}")
 
-        ttk.Label(left, style="Hint.TLabel", justify="left", wraplength=340, text=(
-            f"Copies per label: {self.v['copies'].get()} (set in the main window).")).pack(anchor="w", pady=(6, 2))
+        if not resume:
+            ttk.Label(left, style="Hint.TLabel", justify="left", wraplength=340, text=(
+                f"Copies per label: {self.v['copies'].get()} (set in the main window).")).pack(anchor="w", pady=(6, 2))
         bar = FlowBar(left, track=self.pal["canvas"])
         bar.pack(fill="x", pady=(6, 2))
         info = ttk.Label(left, text="")
@@ -5492,6 +5554,9 @@ class App(tk.Tk):
         go_btn.pack(side="right", padx=(4, 0))
         cancel_btn = ttk.Button(bf, text="Cancel", command=win.destroy)
         cancel_btn.pack(side="right")
+        stuck_btn = ttk.Button(bf, text="Tape stuck?", command=lambda: messagebox.showinfo(
+            "Tape stuck?", tape_stuck_help(pv.get()), parent=win))
+        stuck_btn.pack(side="left")
 
         # ---- preview: the tape strip with cut / half-cut marks
         tb = ttk.Frame(right)
@@ -5527,7 +5592,7 @@ class App(tk.Tk):
         def redraw(*_, start=0):
             """Draw the strip; start > 0 (while printing) draws only the labels still to come."""
             canvas.delete("all")
-            recs = recs_all if which.get() == "all" else recs_sel
+            recs = chosen()
             show = recs[start:]
             c = cut_now()
             along_x = r.landscape  # tape feeds along the label's length
@@ -5557,7 +5622,7 @@ class App(tk.Tk):
                 lt = ("p", f"L{i}")
                 r.draw(canvas, x, y, sc, rec, tag=lt)
                 canvas.create_text((x + 3, y - 3) if along_x else (x - 4, y + 3),
-                                   anchor="sw" if along_x else "ne", text=f"#{i + 1}",
+                                   anchor="sw" if along_x else "ne", text=f"#{i + 1 + (good() if resume else 0)}",
                                    fill=self.pal["caption"], font=("Segoe UI", 8), tags=(f"L{i}", f"N{i}"))
                 last = i == len(recs) - 1
                 if last:
@@ -5619,7 +5684,7 @@ class App(tk.Tk):
         pcb.bind("<<ComboboxSelected>>", load_cut_defaults)
 
         def go():
-            recs = recs_all if which.get() == "all" else recs_sel
+            recs = chosen()
             printer = pv.get()
             c = cut_now()
             # 1. earlier jobs stuck in the queue would hold this one back
@@ -5649,12 +5714,14 @@ class App(tk.Tk):
                     return
             low = ("\n\nThe printer's battery is low and the power adapter isn't connected, so it may stop "
                    "part-way.") if state.get("low_battery") else ""
+            if resume:  # the first try used less tape than was counted
+                self._tape_correct(resume.get("tape"), good() - resume["off"] + 1)
             show_tape_left()
             if state.get("tape_warn"):
                 low += "\n\n" + state["tape_warn"]
             if not messagebox.askyesno("Print labels", f"Print {len(recs)} label(s) on '{printer}'?{low}", parent=win):
                 return
-            save_settings(printer=printer, print_which=which.get())
+            save_settings(printer=printer, **({} if resume else {"print_which": which.get()}))
             if state["supported"]:
                 cutd = st.get("cut", {}); cutd[printer] = c; st["cut"] = cutd
                 save_settings(cut=cutd)
@@ -5682,7 +5749,13 @@ class App(tk.Tk):
             use_tape(state["tape_key"], tape_job_m(done, len_mm))
             job_id = getattr(gp, "job_id", 0)
             self._tape_jobs = getattr(self, "_tape_jobs", {})
-            self._tape_jobs[(printer, job_id or doc)] = {"key": state["tape_key"], "len": len_mm, "n": done}
+            tj = {"key": state["tape_key"], "len": len_mm, "n": done, "left": tape_left(state["tape_key"])[0]}
+            self._tape_jobs[(printer, job_id or doc)] = tj
+            # kept for "Resume last print…": the whole list, where this run started and how far it is
+            off = good() if resume else 0
+            state["job"] = self._last_print = {
+                "recs": recs_all if resume else recs, "renderer": r, "printer": printer, "off": off, "shown": off,
+                "name": resume["name"] if resume else self.tpl.name, "tape": tj, "job_id": job_id, "doc": doc}
             show_printing(printer, getattr(gp, "job_id", 0), doc, done, c)
 
         def show_printing(printer, job_id, doc, n, c):
@@ -5695,7 +5768,7 @@ class App(tk.Tk):
 
             def disable(w):
                 for ch in w.winfo_children():
-                    if ch is not cancel_btn:
+                    if ch not in (cancel_btn, stuck_btn):
                         try:
                             ch.state(["disabled"])
                         except (AttributeError, tk.TclError):
@@ -5762,7 +5835,8 @@ class App(tk.Tk):
                     control_job(printer, job["id"], "delete")
                     self._tape_back(printer, job_id, doc, t["shown"] + 1)  # the one printing still comes out
                     self.say(f"Print cancelled. About {t['shown']} of {n} label(s) were printed; the label "
-                             "that was printing may still finish.", ok=False)
+                             "that was printing may still finish. To print the rest: Print…, Resume last print…",
+                             ok=False)
                 else:  # the whole job is already in the printer's memory
                     self.say("The labels were already sent to the printer, so Windows can't stop them. To stop "
                              "now, press the printer's power button.", ok=False)
@@ -5867,6 +5941,7 @@ class App(tk.Tk):
                 while t["shown"] < target:  # labels finished since the last frame start fading
                     start_fade(t["shown"])
                     t["shown"] += 1
+                    state["job"]["shown"] = state["job"]["off"] + t["shown"]
                 for i, (f, items) in list(t["fades"].items()):
                     f += 1
                     a = min(1.0, f / 14)
@@ -5930,7 +6005,8 @@ class App(tk.Tk):
                     info.config(text="⚠ The printer says: " + next(x for x in t["trouble"].values() if x)
                                      + "\nUse Resume or Cancel in its own window.", style="Err.TLabel")
                 else:
-                    info.config(text=f"Printing label {cur + 1} of {n}…", style="TLabel")
+                    o = state["job"]["off"]
+                    info.config(text=f"Printing label {o + cur + 1} of {o + n}…", style="TLabel")
                 later(40, tick)
 
             later(500, poll)
@@ -5944,6 +6020,8 @@ class App(tk.Tk):
                                   "grey = no cut."})
         win.grab_set()
         load_cut_defaults()
+        if resume:
+            good_changed()
         win.after(60, redraw)
         win.after(30, go_btn.focus_force)
         win.after(250, check_tape)
@@ -5979,6 +6057,16 @@ class App(tk.Tk):
         if j and not j.get("back"):
             j["back"] = max(0, j["n"] - max(0, printed))
             use_tape(j["key"], -j["back"] * j["len"] / 1000)
+            j["left"] = tape_left(j["key"])[0]
+
+    def _tape_correct(self, j, printed):
+        """The user said how many labels really came out. Skipped when the count was changed since
+        (New cassette, Tape left…, another job)."""
+        if not j or j.get("left") is None or tape_left(j["key"])[0] != j["left"]:
+            return
+        back = max(0, j["n"] - max(0, printed))
+        use_tape(j["key"], -(back - j.get("back", 0)) * j["len"] / 1000)
+        j["back"], j["left"] = back, tape_left(j["key"])[0]
 
     def _tape_note(self, printer, job_id, doc):
         j = self._tape_job(printer, job_id, doc)
@@ -5987,7 +6075,8 @@ class App(tk.Tk):
 
     def _print_problem(self, printer, job, doc, tape_mm, n_labels, started):
         """The printer stopped the job: explain it and offer to continue or cancel."""
-        problem = tape_problem(brother_status(printer), tape_mm, printer)
+        status = brother_status(printer)
+        problem = tape_problem(status, tape_mm, printer)
         tj = self._tape_job(printer, job["id"], doc)
         self._tape_back(printer, job["id"], doc, job.get("printed") or 0)
         ran_out = bool(tj and problem and "cassette is empty" in problem[0])
@@ -6001,36 +6090,92 @@ class App(tk.Tk):
             fix = (f"Check that a {tape_mm:.0f} mm tape cassette is loaded and not empty, the cover is closed "
                    "and the printer is switched on.")
         self.say(f"Printing stopped: {what}", ok=False)
-        printed = f"\n\n{job['printed']} of {job['pages']} label(s) were sent before it stopped." \
-            if job.get("pages") and job.get("printed") else ""
-        ans = messagebox.askyesnocancel(
-            "Printing stopped",
-            f"{what}\n\nTo continue: {fix}{printed}\n\n"
-            "Yes = that's fixed, try again (the job starts over from its first label)\n"
-            "No = cancel this print job\n"
-            "Cancel = leave it in the printer's queue", icon="warning")
-        if ans is None:
+        last = getattr(self, "_last_print", None)
+        if not last or last["job_id"] != job["id"] or last["printer"] != printer:
+            last = None  # not the newest job: its labels aren't known any more
+        elif job.get("printed"):  # sent isn't printed yet: the last one sent is the one that stopped
+            last["shown"] = max(last["shown"], last["off"] + min(job["printed"], n_labels) - 1)
+        ans = self._stopped_dialog(printer, what, fix, last, battery_text(status))
+        if ans == "leave":
             return
-        if ans:
+        if ans == "again":
             still = tape_problem(brother_status(printer), tape_mm, printer)
             if still:
                 self.after(100, lambda: self._print_problem(printer, job, doc, tape_mm, n_labels, started))
                 return
+            self._new_cassette_if_empty(tj)
             if tj:
-                if tape_left(tj["key"])[0] == 0:  # it ran out and can print again: a new cassette
-                    set_tape_left(tj["key"], tape_left(tj["key"])[1])
                 use_tape(tj["key"], tape_job_m(tj["n"], tj["len"]))  # starts over from the first label
                 tj.pop("back", None)
+                tj["left"] = tape_left(tj["key"])[0]
+            if last:
+                last["shown"] = last["off"]
             control_job(printer, job["id"], "resume")
             control_job(printer, job["id"], "restart")
             self.say("Trying again…")
             import time
             self.after(4000, lambda: self._watch_print_job(printer, job["id"], doc, tape_mm, n_labels, time.time(),
                                                            True))
+            return
+        control_job(printer, job["id"], "delete")
+        if ans == "resume":
+            for _ in range(15):  # the old job must be out of the queue first
+                if not any(j["id"] == job["id"] for j in print_jobs(printer)):
+                    break
+                self.after(200)
+            self._new_cassette_if_empty(tj)
+            self.say("Choose the last good label to print the rest.")
+            self.print_dialog(resume=last)
         else:
-            control_job(printer, job["id"], "delete")
-            self.say("Print job cancelled. Print again when the printer is ready "
-                     "(tick the rows that are still missing and choose 'Only the selected rows').", ok=False)
+            self.say("Print job cancelled. To print the rest when the printer is ready: Print…, Resume last print…",
+                     ok=False)
+
+    @staticmethod
+    def _new_cassette_if_empty(tj):
+        if tj and tape_left(tj["key"])[0] == 0:  # it ran out and prints again: a new cassette
+            set_tape_left(tj["key"], tape_left(tj["key"])[1])
+
+    def _stopped_dialog(self, printer, what, fix, last, bat=None):
+        """Printing stopped: returns "resume", "again" (from label 1), "delete" or "leave"."""
+        win = self._toplevel()
+        win.title("Printing stopped")
+        win.resizable(False, False)
+        res = {"a": "leave"}
+
+        def done(a):
+            res["a"] = a
+            win.destroy()
+        f = ttk.Frame(win, padding=14)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text="⚠ " + what, style="Err.TLabel", font=("Segoe UI", 10, "bold"), wraplength=520,
+                  justify="left").pack(anchor="w")
+        ttk.Label(f, text="To continue: " + fix, wraplength=520, justify="left").pack(anchor="w", pady=(6, 0))
+        if bat:
+            ttk.Label(f, text=("⚠ " if bat[1] else "🔋 ") + bat[0], style="Err.TLabel" if bat[1] else "TLabel",
+                      wraplength=520, justify="left").pack(anchor="w", pady=(6, 0))
+        if last:
+            ttk.Label(f, text=f"About {last['shown']} of {len(last['recs'])} label(s) came out. Resume lets you check "
+                              "that number, then prints only the rest.", wraplength=520,
+                      justify="left").pack(anchor="w", pady=(6, 0))
+        lf = ttk.LabelFrame(f, text="If tape is stuck or hanging out", padding=8)
+        lf.pack(fill="x", pady=(10, 0))
+        ttk.Label(lf, text=tape_stuck_help(printer), wraplength=500, justify="left").pack(anchor="w")
+        b = ttk.Frame(f)
+        b.pack(fill="x", pady=(12, 0))
+        acts = ([("Resume…", "resume")] if last else []) + [("Start over", "again"), ("Cancel job", "delete"),
+                                                             ("Leave in queue", "leave")]
+        btns = {}
+        for txt, a in acts:
+            btns[a] = ttk.Button(b, text=txt, command=lambda a=a: done(a))
+            btns[a].pack(side="left", padx=(0, 6))
+        attach_tips(win, {btns["again"]: "Prints this job again from its first label.",
+                          btns["leave"]: "Does nothing now. The job stays in the printer's queue."})
+        win.bind("<Escape>", lambda e: done("leave"))
+        win.protocol("WM_DELETE_WINDOW", lambda: done("leave"))
+        win.after(60, btns[acts[0][1]].focus_force)
+        win.grab_set()
+        self.wait_window(win)
+        return res["a"]
 
     def save_labels_as(self):
         """Pick the file name and folder for the label file yourself."""
