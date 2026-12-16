@@ -5305,7 +5305,17 @@ class App(tk.Tk):
                 tape_lbl.config(style="Hint.TLabel", text=(
                     f"Can't read the tape from this printer (it is connected by Bluetooth or the network, or isn't "
                     f"a Brother P-touch). Make sure {tape_mm:.0f} mm tape is loaded."))
+            fit_height()
             return problem
+
+        def fit_height():
+            """Keep Print / Cancel in view: the printer's messages can take several lines."""
+            win.update_idletasks()
+            need = min(left.winfo_reqheight(), win.winfo_screenheight() - 90)
+            win.minsize(820, max(520, need))
+            if win.state() == "normal" and win.winfo_height() < need:
+                y = max(0, min(win.winfo_y(), win.winfo_screenheight() - need - 80))
+                win.geometry(f"{win.winfo_width()}x{need}+{win.winfo_x()}+{y}")
 
         ttk.Label(left, style="Hint.TLabel", justify="left", wraplength=340, text=(
             f"Copies per label: {self.v['copies'].get()} (set in the main window).")).pack(anchor="w", pady=(6, 2))
