@@ -131,7 +131,8 @@ Update check
      Other P-touch printers: the tool asks each printer's driver which tape
      sizes it has and picks the one matching the label (it warns if that
      printer can't take the tape, e.g. 36 mm on a 24 mm model).
-     Cut options are built in for the PT-P910BT. For another model, click
+     Cut options are built in for the PT-P910BT and the PT-2700 (tapes up to
+     24 mm, no half cut; install Brother's driver first). For another model, click
      "Teach cut settings…" once in the Print window: the printer's own
      settings window opens 6 times and you tick one option each time (about
      a minute, nothing prints). The result is saved in printer_profiles\

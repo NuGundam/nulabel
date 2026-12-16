@@ -1528,7 +1528,7 @@ def _colorref(hexcol):
 # places. A "cut profile" records where: for every option a list of
 # [offset, bitmask, value_when_off, value_when_on] (offsets from the start of the
 # private block) plus the offset of the "auto cut every N labels" count.
-# The PT-P910BT profile is built in; other models are learned once with
+# The PT-P910BT and PT-2700 profiles are built in; other models are learned once with
 # "Teach cut settings…" and saved in printer_profiles\ next to the program.
 PROFILE_DIR = os.path.join(HERE, "printer_profiles")
 CUT_OPTIONS = ("auto", "half", "chain", "trim")
@@ -1538,7 +1538,11 @@ _BUILTIN_PROFILES = [{
                 "half": [[23, 2, 0, 2], [258, 255, 0, 1]],
                 "chain": [[23, 4, 0, 4], [268, 255, 0, 1]],
                 "trim": [[298, 255, 0, 1]]},
-    "every": 281, "source": "built in (measured on the PT-P910BT driver)"}]
+    "every": 281, "source": "built in (measured on the PT-P910BT driver)"}, {
+    "driver": "Brother PT-2700", "extra": 272,  # no half cut, no "every N labels", tapes up to 24 mm
+    "options": {"auto": [[22, 1, 0, 1], [244, 255, 0, 1]],
+                "chain": [[23, 4, 0, 4], [256, 255, 0, 1]]},
+    "every": None, "source": "built in (measured on the PT-2700 driver)"}]
 
 
 class _PRINTER_INFO_2W_HEAD(ctypes.Structure):  # first fields of PRINTER_INFO_2W
@@ -5511,6 +5515,8 @@ class App(tk.Tk):
             win.update_idletasks()
             status = brother_status(printer)
             problem = tape_problem(status, tape_mm, printer)
+            if not state["tape_ok"]:  # no cassette that wide exists for this model
+                problem = (f"{printer} can't print {tape_mm:.0f} mm labels.", "Choose another printer at the top.")
             bat = battery_text(status)
             state["low_battery"] = bool(bat and bat[1])
             if bat:
@@ -5519,7 +5525,8 @@ class App(tk.Tk):
             else:
                 bat_lbl.pack_forget()
             if problem:
-                tape_lbl.config(text=f"✖ {problem[0]}\n→ {problem[1]} Then click Check again.", style="Err.TLabel")
+                again = " Then click Check again." if state["tape_ok"] else ""
+                tape_lbl.config(text=f"✖ {problem[0]}\n→ {problem[1]}{again}", style="Err.TLabel")
             elif status:
                 tape_lbl.config(text=f"✔ Ready: {tape_summary(status)} is loaded.", style="Ok.TLabel")
             else:
@@ -5785,9 +5792,10 @@ class App(tk.Tk):
             bar.configure(maximum=n, value=0)
             bg = [v // 257 for v in canvas.winfo_rgb(self.pal["canvas"])]
             accent = self.pal["select"]
-            # seconds per label: the PT-P910BT feeds ~40-60 mm/s; a cut adds about a second
+            # seconds per label: the PT-P910BT feeds ~40-60 mm/s, the PT-2700 only 10; a cut adds about a second
+            speed = 10.0 if re.search(r"PT-27\d\d", f"{printer} {printer_info(printer)[0]}", re.I) else 45.0
             cuts = (c.get("auto") or c.get("half")) if state["supported"] else True
-            per = len_mm / 45.0 + (0.9 if cuts else 0.25)
+            per = len_mm / speed + (0.9 if cuts else 0.25)
             lead = 1.5  # the printer feeds some tape and warms up before the first label
             t = {"t0": time.time(), "seen": False, "gone": False, "shown": 0, "fades": {}, "frame": 0,
                  "closing": False, "after": [], "popups": set(), "drv": None,

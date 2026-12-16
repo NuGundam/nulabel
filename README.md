@@ -66,7 +66,7 @@ signed with a code-signing certificate.
   with full-cut / half-cut marks.
 - **Print directly** to Brother PT label printers through the Windows driver — every
   label, with auto cut (every N), half cut, chain printing and trim. Tape size is
-  matched to each printer. Cut options are built in for the PT-P910BT; other models
+  matched to each printer. Cut options are built in for the PT-P910BT and PT-2700; other models
   learn them once with **Teach cut settings…** (saved in `printer_profiles\`).
 - **Tape check before printing** — on a USB-connected P-touch the Print window reads the
   cassette from the printer and says exactly what is wrong and what is needed ("the printer
