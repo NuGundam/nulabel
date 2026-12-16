@@ -162,6 +162,9 @@ Update check
         cassette and close the cover."
      It also reports: no cassette, cover open, empty or jammed tape, cutter
      jam, low battery, and a printer that is switched off or unplugged.
+     On a PT-P910BT, P900, P900W or P950NW it also shows the battery (full,
+     half, low, needs charging) and whether the power adapter is connected,
+     and warns before printing on a low battery without the adapter.
      Print won't start until it is fixed (Retry re-checks), so no job gets
      stuck. Jobs already stuck in the queue can be cleared from the same place.
      After printing, the job is followed until it has left the printer. If the

@@ -1883,19 +1883,45 @@ def _ask_usb_status(path, timeout=2.5):
     return result[0] if result else None
 
 
+# Byte 6 of the status answer: (battery, adapter connected). From Brother's raster command reference for
+# PT-P900/P900W/P950NW/P910BT; other models code it differently or not at all, so they show nothing.
+_BATTERY_P910BT = {0x20: ("full", False), 0x22: ("half", False), 0x23: ("low", False), 0x24: ("empty", False),
+                   0x30: ("full", True), 0x32: ("half", True), 0x33: ("low", True), 0x34: ("empty", True),
+                   0x37: ("none", True)}
+_BATTERY_P900 = {0x00: ("full", False), 0x01: ("half", False), 0x02: ("low", False), 0x03: ("empty", False),
+                 0x04: ("", True)}
+_BATTERY = {0x78: _BATTERY_P910BT, 0x71: _BATTERY_P900, 0x6F: _BATTERY_P900, 0x70: _BATTERY_P900}  # by model code
+
+
+def battery_text(status):
+    """(text, needs attention) about the printer's battery, or None when the printer doesn't tell."""
+    b = (status or {}).get("battery")
+    if not b:
+        return None
+    level, adapter = b
+    name = {"full": "Battery: full", "half": "Battery: half", "low": "Battery: low", "empty": "Battery: needs charging",
+            "none": "No battery installed"}.get(level)
+    text = "  •  ".join(x for x in (name, ("power adapter connected" if name else "Power adapter connected")
+                                    if adapter else "") if x)
+    warn = level in ("low", "empty") and not adapter
+    return text + (". Plug in the power adapter before printing." if warn else ""), warn
+
+
 def parse_brother_status(b):
     """The 32-byte P-touch status answer as a dict (None if it isn't one)."""
     if not b or len(b) < 32 or b[0] != 0x80 or b[1] != 0x20:
         return None
     return {"connected": True, "err1": b[8], "err2": b[9], "width": b[10], "media_type": b[11],
-            "tape_color": _TAPE_COLORS.get(b[24], ""), "text_color": _TEXT_COLORS.get(b[25], "")}
+            "tape_color": _TAPE_COLORS.get(b[24], ""), "text_color": _TEXT_COLORS.get(b[25], ""),
+            "battery": _BATTERY.get(b[4], {}).get(b[6])}
 
 
 def brother_status(printer):
     """What a USB Brother label printer has loaded. Returns
     None                    can't tell (Bluetooth / network / another brand / busy printing)
     {"connected": False}    a USB printer that isn't plugged in or is switched off
-    {"connected": True, "width": mm, "media_type", "err1", "err2", "tape_color", "text_color"}"""
+    {"connected": True, "width": mm, "media_type", "err1", "err2", "tape_color", "text_color",
+     "battery": (level, adapter connected) or None}"""
     try:
         driver, port = printer_info(printer)
         if not re.match(r"USB\d+", port or "", re.I):
@@ -5254,6 +5280,7 @@ class App(tk.Tk):
         tf.pack(fill="x", **pad)
         tape_lbl = ttk.Label(tf, text="Checking…", wraplength=330, justify="left")
         tape_lbl.pack(anchor="w")
+        bat_lbl = ttk.Label(tf, text="", wraplength=330, justify="left")  # packed when the printer tells
         ttk.Button(tf, text="Check again", command=lambda: check_tape()).pack(anchor="w", pady=(4, 0))
 
         def check_tape():
@@ -5263,6 +5290,13 @@ class App(tk.Tk):
             win.update_idletasks()
             status = brother_status(printer)
             problem = tape_problem(status, tape_mm, printer)
+            bat = battery_text(status)
+            state["low_battery"] = bool(bat and bat[1])
+            if bat:
+                bat_lbl.config(text=("⚠ " if bat[1] else "🔋 ") + bat[0], style="Err.TLabel" if bat[1] else "TLabel")
+                bat_lbl.pack(anchor="w", pady=(2, 0), after=tape_lbl)
+            else:
+                bat_lbl.pack_forget()
             if problem:
                 tape_lbl.config(text=f"✖ {problem[0]}\n→ {problem[1]} Then click Check again.", style="Err.TLabel")
             elif status:
@@ -5438,7 +5472,9 @@ class App(tk.Tk):
                         "Can't print yet", f"{problem[0]}\n\nTo continue: {problem[1]}\n\n"
                         "Click Retry when that is done, or Cancel to stop.", parent=win, icon="warning"):
                     return
-            if not messagebox.askyesno("Print labels", f"Print {len(recs)} label(s) on '{printer}'?", parent=win):
+            low = ("\n\nThe printer's battery is low and the power adapter isn't connected, so it may stop "
+                   "part-way.") if state.get("low_battery") else ""
+            if not messagebox.askyesno("Print labels", f"Print {len(recs)} label(s) on '{printer}'?{low}", parent=win):
                 return
             save_settings(printer=printer, print_which=which.get())
             if state["supported"]:
